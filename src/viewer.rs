@@ -32,7 +32,6 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
 use rustflutter::engine::Color;
 use rustflutter::painting::Image;
@@ -68,15 +67,6 @@ const ZOOM_PER_NOTCH: f32 = 1.15;
 /// touched the zoom" is a question about floating point rather than about
 /// equality. The original's number.
 const FIT_EPSILON: f32 = 0.0001;
-
-/// Two taps closer together than this, and nearer than [`DOUBLE_CLICK_SLOP`],
-/// are a double-click.
-///
-/// Recognised here rather than by the framework, which has no double-tap
-/// recogniser. It is four lines because a tap already carries where it was, and
-/// the only thing missing is when -- which `Instant::now` has.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-const DOUBLE_CLICK_SLOP: f32 = 24.0;
 
 /// The backdrop. Black rather than the theme's background, because a
 /// photograph is being judged against it.
@@ -122,7 +112,10 @@ pub struct Viewer {
     /// the photograph with it and leaving it hanging over the edges.
     view: Option<Size>,
 
-    last_tap: Option<(Instant, Offset)>,
+    /// The zoom a pinch started from. A scale gesture reports its ratio
+    /// against where the fingers began, so applying it needs the zoom it began
+    /// against; multiplying frame by frame would compound the same pinch.
+    pinch_from: Option<f32>,
 }
 
 impl Viewer {
@@ -138,7 +131,7 @@ impl Viewer {
             offset: Offset::ZERO,
             needs_fit: false,
             view: None,
-            last_tap: None,
+            pinch_from: None,
         }
     }
 
@@ -184,7 +177,7 @@ impl Viewer {
         self.needs_fit = true;
         self.zoom = 1.0;
         self.offset = Offset::ZERO;
-        self.last_tap = None;
+        self.pinch_from = None;
 
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -201,6 +194,27 @@ impl Viewer {
         }
     }
 
+    /// Opens a photograph that is already decoded, with no file behind it.
+    ///
+    /// For tests that need a viewer with geometry -- a zoom, a pan, a pinch --
+    /// rather than a decode. The real `open` spawns a worker and reads a file,
+    /// and neither is what those tests are about.
+    #[cfg(test)]
+    pub(crate) fn open_decoded(&mut self, index: usize, natural: Size) {
+        self.index = Some(index);
+        self.path = Some(PathBuf::from("decoded.jpg"));
+        self.image = Some(Rc::new(
+            Image::from_pixels(&[0u8; 4], 1, 1).expect("the stub allocates"),
+        ));
+        self.natural = Some(natural);
+        self.loading = None;
+        self.failed = false;
+        self.needs_fit = true;
+        self.zoom = 1.0;
+        self.offset = Offset::ZERO;
+        self.pinch_from = None;
+    }
+
     pub fn close(&mut self) {
         self.loading = None;
         self.index = None;
@@ -208,7 +222,7 @@ impl Viewer {
         self.image = None;
         self.natural = None;
         self.failed = false;
-        self.last_tap = None;
+        self.pinch_from = None;
     }
 
     /// Moves `delta` photographs along, stopping at either end.
@@ -395,20 +409,26 @@ impl Viewer {
         self.offset = Offset::new(self.offset.dx + delta.dx, self.offset.dy + delta.dy);
     }
 
-    /// Records a tap and says whether it completed a double-click.
-    pub fn tapped(&mut self, at: Offset) -> bool {
-        let now = Instant::now();
-        let double = match self.last_tap {
-            Some((when, where_)) => {
-                let apart = (at.dx - where_.dx).hypot(at.dy - where_.dy);
-                now.duration_since(when) <= DOUBLE_CLICK && apart <= DOUBLE_CLICK_SLOP
-            }
-            None => false,
-        };
-        // Cleared on a match so three taps are one double-click and a single,
-        // not two overlapping doubles.
-        self.last_tap = if double { None } else { Some((now, at)) };
-        double
+    /// Remembers the zoom a pinch is starting from.
+    pub fn begin_pinch(&mut self) {
+        self.pinch_from = Some(self.zoom);
+    }
+
+    /// Zooms to `scale` times whatever the zoom was when the pinch started,
+    /// about the point between the fingers.
+    ///
+    /// The gesture reports its scale against the start rather than against the
+    /// last event -- which is what makes a pinch that goes out and comes back
+    /// end where it began -- so this has to be applied to the zoom it started
+    /// from, not to the current one.
+    pub fn pinch(&mut self, scale: f32, at: Offset, view: Size) {
+        if self.image.is_none() || !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let from = *self.pinch_from.get_or_insert(self.zoom);
+        let fit = self.fit_zoom(view);
+        let wanted = (from * scale).clamp(fit * MIN_ZOOM_FRACTION, MAX_ZOOM);
+        self.zoom_to(wanted, at);
     }
 
     /// What a double-click does: out to fitting the window, or in to the
@@ -481,6 +501,7 @@ impl Default for Viewer {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
     use super::*;
 
     /// A viewer holding a photograph of a known size, without a decoder.
@@ -649,12 +670,40 @@ mod tests {
     }
 
     #[test]
-    fn two_taps_far_apart_are_not_a_double_click() {
-        let mut viewer = viewer_of(100, 100);
-        assert!(!viewer.tapped(Offset::new(10.0, 10.0)), "one tap is not two");
-        assert!(!viewer.tapped(Offset::new(400.0, 400.0)), "across the screen");
-        assert!(viewer.tapped(Offset::new(402.0, 401.0)), "same place, straight after");
-        assert!(!viewer.tapped(Offset::new(402.0, 401.0)), "a third tap starts over");
+    fn a_pinch_is_measured_from_where_it_started() {
+        let mut viewer = viewer_of(4000, 2000);
+        viewer.fit_if_needed(view());
+        let fit = viewer.zoom;
+
+        viewer.begin_pinch();
+        viewer.pinch(2.0, Offset::new(500.0, 400.0), view());
+        assert!((viewer.zoom - fit * 2.0).abs() < 1e-4, "not doubled: {}", viewer.zoom);
+
+        // The same gesture reporting the same scale again must not compound
+        // it: the fingers have not moved since the last event.
+        viewer.pinch(2.0, Offset::new(500.0, 400.0), view());
+        assert!((viewer.zoom - fit * 2.0).abs() < 1e-4, "compounded: {}", viewer.zoom);
+
+        // Fingers back where they started, and so is the zoom.
+        viewer.pinch(1.0, Offset::new(500.0, 400.0), view());
+        assert!((viewer.zoom - fit).abs() < 1e-4, "not back: {}", viewer.zoom);
+    }
+
+    #[test]
+    fn a_pinch_keeps_the_point_between_the_fingers_still() {
+        let mut viewer = viewer_of(4000, 2000);
+        viewer.fit_if_needed(view());
+        let focal = Offset::new(300.0, 250.0);
+        let (before, size_before) = viewer.destination().expect("an image is open");
+        // Where the focal point falls on the photograph, as a fraction of it.
+        let fraction = (focal.dx - before.dx) / size_before.width;
+
+        viewer.begin_pinch();
+        viewer.pinch(3.0, focal, view());
+
+        let (after, size_after) = viewer.destination().expect("still open");
+        let moved = after.dx + fraction * size_after.width;
+        assert!((moved - focal.dx).abs() < 0.5, "the point under the fingers slid to {moved}");
     }
 
     #[test]

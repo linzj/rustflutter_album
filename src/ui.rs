@@ -608,19 +608,42 @@ fn picture_area(
                 handle.set_state(|state| state.revision += 1);
             }
         })
-        // A double-click toggles between fitting the window and the
-        // photograph's own pixels. Recognised in the viewer rather than by the
-        // framework, which has no double-tap recogniser.
-        .with_tap({
+        // A double tap toggles between fitting the window and the photograph's
+        // own pixels. The framework recognises it now, so the viewer's own
+        // timing and slop are gone -- along with the difference between what
+        // this called a double click and what the rest of the system does.
+        .with_double_tap({
             let handle = handle.clone();
             let model = Rc::clone(&model);
             move |tap| {
+                model.borrow_mut().viewer.toggle_zoom(tap.local_position, view);
+                handle.set_state(|state| state.revision += 1);
+            }
+        })
+        // Pinching zooms about the point between the fingers, which is the
+        // same rule the wheel follows and for the same reason: zoom about
+        // anything else and what the reader was looking at slides away.
+        //
+        // The scale is measured from where the fingers started, so each update
+        // asks for the ratio since the last one -- applying the absolute scale
+        // every frame would compound it.
+        .with_scale_start({
+            let handle = handle.clone();
+            let model = Rc::clone(&model);
+            move |_| {
+                model.borrow_mut().viewer.begin_pinch();
+                handle.set_state(|state| state.revision += 1);
+            }
+        })
+        .with_scale_update({
+            let handle = handle.clone();
+            let model = Rc::clone(&model);
+            move |scale| {
                 let mut guard = model.borrow_mut();
-                if guard.viewer.tapped(tap.local_position) {
-                    guard.viewer.toggle_zoom(tap.local_position, view);
-                    drop(guard);
-                    handle.set_state(|state| state.revision += 1);
-                }
+                guard.viewer.pinch(scale.scale, scale.local_focal_point, view);
+                guard.viewer.pan(scale.focal_delta);
+                drop(guard);
+                handle.set_state(|state| state.revision += 1);
             }
         })
         .with_drag_update(move |drag| {
@@ -883,6 +906,69 @@ mod tests {
             pressure: 1.0,
             local_position: at,
         }
+    }
+
+    /// One finger of a two-finger gesture.
+    fn finger(id: i64, at: Offset, change: PointerChange, micros: i64) -> PointerEvent {
+        PointerEvent { pointer_id: id, ..touch(at, change, Offset::ZERO, micros) }
+    }
+
+    /// Pinching the open photograph, end to end.
+    ///
+    /// Two fingers cannot be injected into this emulator -- a production image
+    /// will not let a shell write to /dev/input -- so the gesture is driven
+    /// through the tree instead. Everything below the platform's own
+    /// MotionEvent handling is here: the hit test, the router deciding this is
+    /// a pinch rather than two drags, and the viewer applying it.
+    #[test]
+    fn two_fingers_spreading_zoom_the_photograph() {
+        let model = album_of(8);
+        let size = Size::new(900.0, 700.0);
+        // A photograph that is already decoded: this test is about the
+        // gesture, and these paths have no files behind them.
+        model.borrow_mut().viewer.open_decoded(0, Size::new(4000.0, 3000.0));
+
+        let (tree, mut root) = mount(Rc::clone(&model), size);
+        root.layout(BoxConstraints::tight(size.width, size.height));
+        model.borrow_mut().viewer.fit_if_needed(size);
+        let fitted = model.borrow().viewer.destination().expect("an open photograph").1;
+
+        let mut router = GestureRouter::new();
+        let centre = Offset::new(size.width / 2.0, size.height / 2.0);
+        let mut now = 1_000_000;
+        router.dispatch(
+            root.as_ref(),
+            &finger(1, Offset::new(centre.dx - 50.0, centre.dy), PointerChange::Down, now),
+        );
+        now += 16_667;
+        router.dispatch(
+            root.as_ref(),
+            &finger(2, Offset::new(centre.dx + 50.0, centre.dy), PointerChange::Down, now),
+        );
+        // Both fingers out to twice the separation, four frames apiece.
+        for step in 1..=4 {
+            let spread = 50.0 + 50.0 * step as f32 / 4.0;
+            now += 16_667;
+            router.dispatch(
+                root.as_ref(),
+                &finger(1, Offset::new(centre.dx - spread, centre.dy), PointerChange::Move, now),
+            );
+            now += 16_667;
+            router.dispatch(
+                root.as_ref(),
+                &finger(2, Offset::new(centre.dx + spread, centre.dy), PointerChange::Move, now),
+            );
+        }
+
+        let zoomed = model.borrow().viewer.destination().expect("still open").1;
+        assert!(
+            zoomed.width > fitted.width * 1.5,
+            "the photograph should have grown from {} to about {}, not {}",
+            fitted.width,
+            fitted.width * 2.0,
+            zoomed.width
+        );
+        drop(tree);
     }
 
     /// A flick, end to end: the grid has to keep moving after the finger has
