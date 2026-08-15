@@ -1,5 +1,9 @@
-// The two things this album needs from Windows: a thumbnail decoder and a
-// folder picker.
+// The two things this album needs from Windows: an image decoder and a folder
+// picker.
+//
+// The decoder is asked for two depths from one pipeline -- a grid thumbnail,
+// which prefers the container's embedded copy, and the frame itself for the
+// full-image viewer, which must not.
 //
 // Ported from flutter_album's `windows/native/album_decoder.cpp`, which was
 // itself the WIC counterpart of WinUI3Album's ThumbnailLoader.DecodeAsync. The
@@ -116,26 +120,20 @@ class ScopedCom {
   bool owned_ = false;
 };
 
-}  // namespace
-
-extern "C" {
-
-// Decodes a thumbnail for `path`, scaled so its longest pre-orientation edge is
-// at most `target_width`.
+// Decodes `path` into a premultiplied-RGBA buffer whose longest
+// pre-orientation edge is at most `max_edge`.
 //
-// On success returns 0 and fills *out_pixels with a malloc'd 32bpp
-// premultiplied-RGBA buffer of (*out_w * *out_h * 4) bytes, tightly packed. The
-// caller releases it with album_free. Returns a non-zero HRESULT on failure.
-//
-// `path` is a NUL-terminated UTF-16 string. Spelled as uint16_t rather than
-// wchar_t so the signature is the same width everywhere and the Rust
-// declaration can be one line rather than two behind a cfg -- wchar_t is 16
-// bits here and 32 on the platforms album_native_stub.cc covers.
-int32_t album_decode_thumbnail(const uint16_t* path,
-                               int32_t target_width,
-                               uint8_t** out_pixels,
-                               int32_t* out_w,
-                               int32_t* out_h) {
+// `allow_embedded` chooses between the two things this file is asked for. A
+// grid thumbnail takes the container's embedded copy when there is one, which
+// is what makes a folder of phone photographs scroll at all. The full-image
+// viewer must not: the embedded copy is a couple of hundred pixels across, so
+// taking it would show a blurred square where the photograph should be.
+int32_t DecodeImage(const uint16_t* path,
+                    int32_t max_edge,
+                    bool allow_embedded,
+                    uint8_t** out_pixels,
+                    int32_t* out_w,
+                    int32_t* out_h) {
   if (!path || !out_pixels || !out_w || !out_h) {
     return E_POINTER;
   }
@@ -175,7 +173,8 @@ int32_t album_decode_thumbnail(const uint16_t* path,
     // item, the JPEG EXIF thumb). This is the whole reason a folder of phone
     // photographs scrolls at all.
     IWICBitmapSource* thumb = nullptr;
-    if (SUCCEEDED(frame->GetThumbnail(&thumb)) && thumb != nullptr) {
+    if (allow_embedded && SUCCEEDED(frame->GetThumbnail(&thumb)) &&
+        thumb != nullptr) {
       source = thumb;  // takes ownership of the ref
     } else {
       frame->AddRef();
@@ -196,8 +195,8 @@ int32_t album_decode_thumbnail(const uint16_t* path,
   if (SUCCEEDED(hr)) {
     UINT tw = sw, th = sh;
     const UINT longest = sw > sh ? sw : sh;
-    if (target_width > 0 && longest > static_cast<UINT>(target_width)) {
-      const double scale = static_cast<double>(target_width) / longest;
+    if (max_edge > 0 && longest > static_cast<UINT>(max_edge)) {
+      const double scale = static_cast<double>(max_edge) / longest;
       tw = static_cast<UINT>(sw * scale + 0.5);
       th = static_cast<UINT>(sh * scale + 0.5);
       if (tw < 1) {
@@ -289,6 +288,46 @@ int32_t album_decode_thumbnail(const uint16_t* path,
   }
 
   return static_cast<int32_t>(hr);
+}
+
+}  // namespace
+
+extern "C" {
+
+// Decodes a grid thumbnail for `path`, scaled so its longest pre-orientation
+// edge is at most `target_width`.
+//
+// On success returns 0 and fills *out_pixels with a malloc'd 32bpp
+// premultiplied-RGBA buffer of (*out_w * *out_h * 4) bytes, tightly packed. The
+// caller releases it with album_free. Returns a non-zero HRESULT on failure.
+//
+// `path` is a NUL-terminated UTF-16 string. Spelled as uint16_t rather than
+// wchar_t so the signature is the same width everywhere and the Rust
+// declaration can be one line rather than two behind a cfg -- wchar_t is 16
+// bits here and 32 on the platforms album_native_stub.cc covers.
+int32_t album_decode_thumbnail(const uint16_t* path,
+                               int32_t target_width,
+                               uint8_t** out_pixels,
+                               int32_t* out_w,
+                               int32_t* out_h) {
+  return DecodeImage(path, target_width, /*allow_embedded=*/true, out_pixels,
+                     out_w, out_h);
+}
+
+// The same, for the full-image viewer: the frame itself, never the embedded
+// thumbnail, scaled down only if it is larger than `max_edge`.
+//
+// Slow -- a phone photograph is tens of megapixels and this decodes all of it
+// -- which is why it runs on a thread of its own rather than in the thumbnail
+// pool, where it would hold a worker for a second while a screenful of cells
+// waited behind it.
+int32_t album_decode_full(const uint16_t* path,
+                          int32_t max_edge,
+                          uint8_t** out_pixels,
+                          int32_t* out_w,
+                          int32_t* out_h) {
+  return DecodeImage(path, max_edge, /*allow_embedded=*/false, out_pixels,
+                     out_w, out_h);
 }
 
 void album_free(uint8_t* pixels) {

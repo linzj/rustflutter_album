@@ -36,7 +36,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use rustflutter::painting::Image;
 
-use crate::native::{self, Thumbnail};
+use crate::native::{self, Pixels};
 
 /// The longest edge a decoded thumbnail is scaled to. Cells are 120 logical
 /// pixels, so this is a shade under 2x -- enough for a high-DPI display without
@@ -56,12 +56,12 @@ struct Job {
     path: PathBuf,
 }
 
-/// One decode, on its way back. `Thumbnail` is plain bytes, so unlike the
-/// engine image it becomes on arrival there is nothing here that has to be
-/// explained to the compiler.
+/// One decode, on its way back. `Pixels` is plain bytes, so unlike the engine
+/// image it becomes on arrival there is nothing here that has to be explained
+/// to the compiler.
 struct Decoded {
     path: PathBuf,
-    thumbnail: Option<Thumbnail>,
+    thumbnail: Option<Pixels>,
 }
 
 /// The shared queue. `stop` is what unblocks the workers at shutdown; without

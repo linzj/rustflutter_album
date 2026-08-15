@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use crate::native;
 use crate::scanner::{Scan, Scanner};
 use crate::thumbnails::Thumbnails;
+use crate::viewer::Viewer;
 
 /// The album's model. Owned by the application, read while building.
 pub struct Album {
@@ -26,6 +27,9 @@ pub struct Album {
     pub status: String,
     pub folder: Option<PathBuf>,
     pub thumbnails: Thumbnails,
+    /// The full-image viewer. Closed until a thumbnail is tapped, and while it
+    /// is closed it costs a handful of `None`s.
+    pub viewer: Viewer,
 
     scanner: Scanner,
     scan: Option<Scan>,
@@ -42,6 +46,7 @@ impl Album {
             status: String::from("请选择一个文件夹"),
             folder: None,
             thumbnails: Thumbnails::with_default_workers(),
+            viewer: Viewer::new(),
             scanner: Scanner::new(),
             scan: None,
             picking: None,
@@ -96,14 +101,38 @@ impl Album {
             changed = true;
         }
 
+        // And the viewer's own decode, which is one photograph rather than a
+        // screenful but is the same arrangement: bytes on a channel, turned
+        // into an engine image here because here is the UI thread.
+        if self.viewer.pump() {
+            changed = true;
+        }
+
         changed
+    }
+
+    /// Opens the photograph at `index` in the full-image viewer.
+    ///
+    /// Out of range does nothing, which is what a tap on the empty part of a
+    /// short last row produces.
+    pub fn open_viewer(&mut self, index: usize) {
+        let Some(path) = self.photos.get(index) else { return };
+        self.viewer.open(index, path.clone());
+    }
+
+    /// Moves the viewer `delta` photographs along, if it is open.
+    pub fn step_viewer(&mut self, delta: isize) {
+        self.viewer.step(delta, &self.photos);
     }
 
     /// Whether anything is still running. While this is true the application
     /// asks for another frame; when it goes false the engine goes idle and a
     /// finished album costs nothing to keep on screen.
     pub fn is_busy(&self) -> bool {
-        self.scan.is_some() || self.picking.is_some() || self.thumbnails.is_busy()
+        self.scan.is_some()
+            || self.picking.is_some()
+            || self.thumbnails.is_busy()
+            || self.viewer.is_busy()
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -138,6 +167,9 @@ impl Album {
     pub fn open(&mut self, root: PathBuf) {
         self.photos.clear();
         self.thumbnails.clear();
+        // The viewer holds an index into the list that is about to be emptied,
+        // so it goes with it.
+        self.viewer.close();
         self.status = String::from("正在扫描…");
         self.folder = Some(root.clone());
         self.scan = Some(self.scanner.start(root));
@@ -165,6 +197,18 @@ impl Album {
             std::thread::yield_now();
         }
         self.thumbnails.collect();
+    }
+
+    /// Blocks until the open photograph has been decoded, for the headless
+    /// render. A full frame is a second's work, so this is the longest of the
+    /// three waits and the one most worth having a deadline on.
+    pub fn wait_for_viewer(&mut self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.viewer.is_busy() && std::time::Instant::now() < deadline {
+            self.viewer.pump();
+            std::thread::yield_now();
+        }
+        self.viewer.pump();
     }
 }
 

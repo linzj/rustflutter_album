@@ -28,6 +28,7 @@
 //! ```text
 //! cargo run --release -- <folder>
 //! cargo run --release -- --png out.png <folder>
+//! cargo run --release -- --open 12 <folder>   # straight into the viewer
 //! cargo test
 //! ```
 
@@ -37,6 +38,7 @@ mod native;
 mod scanner;
 mod thumbnails;
 mod ui;
+mod viewer;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -62,9 +64,10 @@ const HEADLESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let folder = folder_argument(&args);
+    let open = opened_argument(&args);
 
     if let Some(path) = named(&args, "--png") {
-        return render_png(&path, folder);
+        return render_png(&path, folder, open);
     }
 
     // The model is made inside the factory rather than captured by it: a
@@ -75,6 +78,14 @@ fn main() -> ExitCode {
         let model = Rc::new(RefCell::new(Album::new()));
         if let Some(folder) = folder.clone() {
             model.borrow_mut().open(folder);
+            // Opening the viewer needs the walk to have found the photograph
+            // first, so this waits where nothing else does. It is a debugging
+            // convenience -- the original's second command-line argument --
+            // and not a path a reader ever takes.
+            if let Some(index) = open {
+                model.borrow_mut().wait_for_scan(HEADLESS_TIMEOUT);
+                model.borrow_mut().open_viewer(index);
+            }
         }
         Box::new(WidgetHost::new(AlbumApp::new(model)))
     });
@@ -99,13 +110,17 @@ fn main() -> ExitCode {
 /// Two builds rather than one: the first is what asks the pipeline for the
 /// thumbnails the window would show, and only the second can draw them. A
 /// windowed run does the same thing across two frames without noticing.
-fn render_png(path: &str, folder: Option<PathBuf>) -> ExitCode {
+fn render_png(path: &str, folder: Option<PathBuf>, open: Option<usize>) -> ExitCode {
     rustflutter::engine::initialize();
 
     let model = Rc::new(RefCell::new(Album::new()));
     if let Some(folder) = folder {
         model.borrow_mut().open(folder);
         model.borrow_mut().wait_for_scan(HEADLESS_TIMEOUT);
+    }
+    if let Some(index) = open {
+        model.borrow_mut().open_viewer(index);
+        model.borrow_mut().wait_for_viewer(HEADLESS_TIMEOUT);
     }
 
     let size = Size::new(WIDTH as f32, HEIGHT as f32);
@@ -129,14 +144,27 @@ fn render_png(path: &str, folder: Option<PathBuf>) -> ExitCode {
         |context| root.paint(context, Offset::ZERO),
     );
 
-    let (photos, decoded, cached, workers, wanted) = {
+    let (photos, decoded, cached, workers, wanted, viewing) = {
         let model = model.borrow();
+        // What the viewer is showing, if it is open: the name and the size the
+        // full decode actually produced, which is the one thing that separates
+        // a viewer that opened from a viewer that opened on nothing.
+        let viewing = model.viewer.index().map(|index| {
+            let name = model.viewer.name().unwrap_or("?").to_string();
+            match model.viewer.natural() {
+                Some(size) => {
+                    format!(", viewing #{index} {name} at {}x{}", size.width, size.height)
+                }
+                None => format!(", viewing #{index} {name} -- undecodable"),
+            }
+        });
         (
             model.photos.len(),
             model.thumbnails.decoded_total(),
             model.thumbnails.cached(),
             model.thumbnails.worker_count(),
             model.thumbnails.window().len(),
+            viewing.unwrap_or_default(),
         )
     };
     match layer_tree.write_png(std::path::Path::new(path)) {
@@ -146,7 +174,7 @@ fn render_png(path: &str, folder: Option<PathBuf>) -> ExitCode {
             // alike in the PNG.
             println!(
                 "album: wrote {path} -- {photos} photographs, {wanted} wanted by \
-                 the window, {decoded} decoded on {workers} threads, {cached} held"
+                 the window, {decoded} decoded on {workers} threads, {cached} held{viewing}"
             );
             ExitCode::SUCCESS
         }
@@ -184,6 +212,15 @@ fn folder_argument(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// `--open <index>`: which photograph to open in the viewer at startup.
+///
+/// The original took the same thing as a second bare argument, for the same
+/// reason -- it exercises the full-image decode and draw without a hand on the
+/// mouse, which is what makes the viewer testable at all from a command line.
+fn opened_argument(args: &[String]) -> Option<usize> {
+    named(args, "--open")?.parse().ok()
+}
+
 fn named(args: &[String], flag: &str) -> Option<String> {
     let index = args.iter().position(|argument| argument == flag)?;
     args.get(index + 1).cloned()
@@ -218,6 +255,14 @@ mod tests {
     fn a_folder_that_is_not_one_is_not_opened() {
         assert_eq!(folder_argument(&args(&["nowhere-at-all"])), None);
         assert_eq!(folder_argument(&[]), None);
+    }
+
+    #[test]
+    fn the_open_flag_takes_an_index_or_nothing() {
+        assert_eq!(opened_argument(&args(&["--open", "12"])), Some(12));
+        assert_eq!(opened_argument(&args(&["--open", "-1"])), None, "not an index");
+        assert_eq!(opened_argument(&args(&["--open", "nope"])), None);
+        assert_eq!(opened_argument(&args(&[])), None);
     }
 
     #[test]

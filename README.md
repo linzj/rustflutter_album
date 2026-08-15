@@ -1,7 +1,8 @@
 # rustflutter_album
 
 A high-density photo album: point it at a folder and it shows every photograph
-in it as a scrolling grid of thumbnails.
+in it as a scrolling grid of thumbnails, and any one of them full size when you
+click it.
 
 <p align="center">
   <img src="docs/album.png" width="70%">
@@ -15,9 +16,15 @@ requirements decided before the framework was.
 ```sh
 cargo run --release                          # opens empty; pick a folder
 cargo run --release -- D:\Photos             # opens that folder
+cargo run --release -- --open 12 D:\Photos   # straight into the viewer
 cargo run --release -- --png out.png D:\Photos    # one frame, headless
 cargo test
 ```
+
+`--open` is the original's second command-line argument, kept for the reason it
+was added there: it drives the full-image decode and draw without a hand on the
+mouse, which is what makes the viewer checkable from a command line. Combined
+with `--png` it renders the viewer rather than the grid.
 
 ## Building
 
@@ -59,6 +66,40 @@ The linker can also be set without editing, via
 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`. Cargo has no way to resolve a
 path dependency from an environment variable, so that one has to be edited.
 
+## The viewer
+
+Clicking a thumbnail opens the photograph over the whole window: fitted and
+centred, wheel to zoom about the pointer, drag to pan, double-click to toggle
+between fitted and its own pixels, and Previous / Next / Close along the edges.
+The original's geometry, down to the zoom limits.
+
+Two things are different, and both are the framework rather than the album:
+
+- **There are no keyboard shortcuts.** The original closes on Escape and steps
+  with the arrow keys. Nothing delivers a key event to Rust yet -- see the
+  repository's known limitations -- so the on-screen controls are all there is.
+  Escape currently closes the *window*, which is the host's own debugging
+  shortcut and will want revisiting once the viewer is more than a demo.
+- **There is no colour management.** WinUI3Album decodes to 16 bits, converts
+  PQ or HLG into scRGB linear and presents through an FP16 swapchain, so an HDR
+  photograph on an HDR display is HDR. The engine's image path is one format --
+  8-bit premultiplied RGBA -- so a wide-gamut or HDR source arrives here already
+  flattened. That is a rendering capability the engine would have to grow; it is
+  not something the album can work around.
+
+What it does inherit is the decode discipline. The grid's decoder prefers the
+container's embedded thumbnail, because that is what makes a folder of phone
+photographs scroll; the viewer's must not, because the embedded copy is a couple
+of hundred pixels across. Same WIC pipeline, one flag apart. The full decode runs
+on a thread of its own rather than in the thumbnail pool, where a
+forty-megapixel frame would hold a worker for a second while a screenful of
+cells queued behind it.
+
+And the cancellation disappears again, for the third time in this port: opening
+a photograph keeps the receiving end of a channel, and opening the next one
+drops it, so a superseded decode finds nobody listening and exits. That is what
+the C# version's `CancellationTokenSource` is for.
+
 ## What it has to get right
 
 Four things, and all four are about a folder being larger than a screen.
@@ -88,16 +129,19 @@ hundred thousand cost the same to have open.
 
 ## What the port had to build
 
-The Dart version leaned on four things this framework does not have, and each
-one turned into something rather than nothing.
+The earlier versions leaned on things this framework does not have, and each one
+turned into something rather than nothing.
 
-| Dart | Here | Why it is different, not just rewritten |
+| There | Here | Why it is different, not just rewritten |
 |---|---|---|
 | `GridView.builder` | `grid.rs` | The window is arithmetic, not widget lifecycle |
 | `Isolate` + `SendPort` | `scanner.rs`, `thumbnails.rs` | Threads and channels; cancellation is a generation counter, not `Isolate.kill` |
 | `dart:ffi` + `album_decoder.dll` | `native/` | Compiled straight into the binary by `cc` — nothing to load, nothing to ship beside it |
-| `decodeImageFromPixels` | `rf_image_from_pixels` | The one thing added to rustflutter itself |
+| `decodeImageFromPixels` | `rf_image_from_pixels` | Added to rustflutter itself |
 | `file_picker` | `native::pick_folder` | `IFileOpenDialog` on a thread of its own, so the album keeps drawing behind it |
+| a `Tapped` handler per cell | `GridMetrics::index_at` | There are no cell widgets, so the tap lands on the grid and the layout arithmetic runs backwards |
+| `PointerWheelChanged` with a position | `ScrollEvent` | The framework's scroll callback carried only a delta; a zoom about the pointer needs where, so it now carries both |
+| `CanvasSwapChain` + `ColorManagementEffect` | — | Not portable. See [The viewer](#the-viewer) |
 
 ### The cancellation token that disappeared
 
@@ -128,14 +172,21 @@ src/
 ├── scanner.rs     the folder walk, on a thread, in batches
 ├── thumbnails.rs  the decode pool, the queue and the bounded cache
 ├── grid.rs        the virtualisation arithmetic and the cells
+├── viewer.rs      the full-image viewer: its decode, its transform, its layer
 ├── ui.rs          the toolbar, the scrolling, the wiring to the frame loop
-└── native/        WIC thumbnail decoding and the folder picker
+└── native/        WIC decoding and the folder picker
 ```
 
-30 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
-arithmetic and the scroll — including a wheel event dispatched through the real
-gesture router, which is what pins the claim that scrolling moves the window
-rather than the whole album.
+49 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
+arithmetic, the scroll and the viewer's transform — including a wheel and a tap
+dispatched through the real gesture router, which is what pins the two claims
+that are easy to assert and hard to keep true: that scrolling moves the window
+rather than the whole album, and that a click opens the photograph it landed on.
+
+They run on one thread, and `.cargo/config.toml` says why: laying out a widget
+tree lays out text, the engine's text stack is single-threaded by design, and
+two tests shaping text at once corrupt the heap — after reporting every test as
+passed.
 
 ## Notes
 
@@ -147,7 +198,11 @@ rather than the whole album.
   A HEIC or JPEG usually carries a small copy of itself; decoding that instead
   of the full frame is the difference between a folder that scrolls and one
   that stutters. `native/album_native_win.cc` tries it first and falls back to a
-  reduced-size decode.
+  reduced-size decode — and skips it entirely for the viewer, which wants the
+  frame.
+- **The viewer decodes to 4096 pixels on its longest edge.** One engine image is
+  one texture, and a 48-megapixel photograph at full size would be a 256 MB one.
+  At 4096 it is 67 MB and still more detail than any window here can show.
 - **The folder picker has no owner window**, so it is not modal to the album.
   Making it modal needs the host to hand out its `HWND`, which nothing else
   wants yet.

@@ -127,6 +127,44 @@ impl GridMetrics {
         start..end.max(start)
     }
 
+    /// Which photograph is under a point in the viewport, if any.
+    ///
+    /// The inverse of [`position`], and it exists because the grid is one hit
+    /// target rather than one per cell: there are no cell widgets to be tapped,
+    /// so the tap arrives at the grid and this is what turns it back into an
+    /// index. The same arithmetic that decided where to draw the cell decides
+    /// which cell was hit, which is the property that makes a grid of a hundred
+    /// thousand photographs cost nothing to click on.
+    ///
+    /// Returns None for the gaps between cells and the inset around them, so a
+    /// tap that lands in a seam opens nothing rather than opening a neighbour.
+    ///
+    /// [`position`]: GridMetrics::position
+    pub fn index_at(&self, x: f32, y: f32, scroll: f32, count: usize) -> Option<usize> {
+        let content_y = y + scroll;
+        if x < SPACING || content_y < SPACING {
+            return None;
+        }
+
+        let column_stride = self.cell_width + SPACING;
+        let column = ((x - SPACING) / column_stride) as usize;
+        if column >= self.columns || (x - SPACING) - column as f32 * column_stride > self.cell_width
+        {
+            return None; // past the last column, or in the gap after this one
+        }
+
+        let row_stride = CELL_HEIGHT + SPACING;
+        let row = ((content_y - SPACING) / row_stride) as usize;
+        if (content_y - SPACING) - row as f32 * row_stride > CELL_HEIGHT {
+            return None; // in the gap below this row
+        }
+
+        let index = row * self.columns + column;
+        // The last row is usually short, and the empty cells after it are not
+        // photographs however much they look like part of the grid.
+        (index < count).then_some(index)
+    }
+
     /// Where a photo sits in content coordinates -- before the scroll offset is
     /// taken off, which is what `build` does when it positions the cell.
     pub fn position(&self, index: usize) -> (f32, f32) {
@@ -280,6 +318,46 @@ mod tests {
         let widened = metrics.with_overscan(metrics.visible_rows(0.0, 600.0));
         assert_eq!(widened.start, 0);
         assert!(widened.end <= metrics.rows);
+    }
+
+    /// The round trip: every cell the grid draws is a cell a tap in the middle
+    /// of it finds again.
+    #[test]
+    fn a_tap_finds_the_cell_it_landed_on() {
+        let metrics = GridMetrics::new(800.0, 100);
+        let scroll = 240.0;
+        for index in 0..100 {
+            let (x, y) = metrics.position(index);
+            let middle_x = x + metrics.cell_width / 2.0;
+            let middle_y = y + CELL_HEIGHT / 2.0 - scroll;
+            assert_eq!(
+                metrics.index_at(middle_x, middle_y, scroll, 100),
+                Some(index),
+                "cell {index} at ({middle_x}, {middle_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tap_in_a_gap_opens_nothing() {
+        let metrics = GridMetrics::new(800.0, 100);
+        // The inset above the first row, and the seam between the first two
+        // columns: both are grid, neither is a photograph.
+        assert_eq!(metrics.index_at(60.0, 0.5, 0.0, 100), None);
+        assert_eq!(metrics.index_at(metrics.cell_width + SPACING * 1.5, 60.0, 0.0, 100), None);
+        assert_eq!(metrics.index_at(0.5, 60.0, 0.0, 100), None, "the left inset");
+    }
+
+    #[test]
+    fn a_tap_past_the_last_photograph_opens_nothing() {
+        let metrics = GridMetrics::new(800.0, 10);
+        // The last row is short. Whatever is right of the tenth cell looks like
+        // grid and is not.
+        let (x, y) = metrics.position(9);
+        let beyond = x + metrics.cell_width + SPACING + metrics.cell_width / 2.0;
+        assert_eq!(metrics.index_at(beyond, y + 60.0, 0.0, 10), None);
+        // And below every row there is.
+        assert_eq!(metrics.index_at(60.0, metrics.content_height + 40.0, 0.0, 10), None);
     }
 
     #[test]

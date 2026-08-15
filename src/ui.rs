@@ -27,7 +27,9 @@ use std::rc::Rc;
 use rustflutter::ElementTree;
 use rustflutter::gestures::PointerHandlers;
 use rustflutter::prelude::*;
-use rustflutter::render::{CrossAxisAlignment, EdgeInsets, RenderFlex, Size};
+use rustflutter::render::{
+    CrossAxisAlignment, EdgeInsets, RenderClipRect, RenderFlex, RenderStack, Size, StackPosition,
+};
 use rustflutter::widgets::{BoxedWidget, Container, Empty, Expanded, Pointer, SizedBox, Text};
 
 use crate::album::Album;
@@ -38,6 +40,16 @@ pub const TOOLBAR_HEIGHT: f32 = 60.0;
 
 const PICK_BUTTON: u64 = 1;
 const GRID_REGION: u64 = 2;
+const VIEWER_REGION: u64 = 3;
+const CLOSE_BUTTON: u64 = 4;
+const PREV_BUTTON: u64 = 5;
+const NEXT_BUTTON: u64 = 6;
+
+/// The viewer's controls: wide enough for three Chinese characters, and set in
+/// from the edges far enough not to be mistaken for part of the photograph.
+const CONTROL_WIDTH: f32 = 104.0;
+const CONTROL_HEIGHT: f32 = 40.0;
+const CONTROL_INSET: f32 = 16.0;
 
 /// One full turn of the scanning spinner.
 const SPINNER_PERIOD_MICROS: i64 = 1_200_000;
@@ -153,7 +165,7 @@ impl StatefulComponent for HomePage {
         let theme = theme_of(context);
         let viewport_height = (self.size.height - TOOLBAR_HEIGHT).max(0.0);
 
-        let (metrics, scroll, visible, status, scanning) = {
+        let (metrics, scroll, visible, count, status, scanning, viewing) = {
             let mut guard = self.model.borrow_mut();
             let album = &mut *guard;
             let count = album.photos.len();
@@ -166,11 +178,42 @@ impl StatefulComponent for HomePage {
             // Slightly more than is on screen, so a flick lands on pictures
             // rather than placeholders. This is the whole of the realisation
             // window: the pipeline forgets everything outside it.
+            //
+            // Computed even while the viewer is covering the grid, and
+            // deliberately: it is arithmetic, the decodes it asks for have
+            // already happened, and it means closing the viewer returns to a
+            // grid of photographs rather than one of placeholders.
             let wanted = metrics.indices(metrics.with_overscan(rows), count);
             album.thumbnails.set_window(album.photos[wanted].to_vec());
 
-            (metrics, scroll, visible, album.status.clone(), album.is_scanning())
+            // The first frame that has both the picture and the window it is
+            // going into is the frame that can size it.
+            album.viewer.fit_if_needed(self.size);
+
+            (
+                metrics,
+                scroll,
+                visible,
+                count,
+                album.status.clone(),
+                album.is_scanning(),
+                album.viewer.is_open(),
+            )
         };
+
+        // The overlay covers the toolbar as well as the grid, which is what the
+        // original does -- a photograph is being looked at, and the chrome of
+        // the folder it came from is not part of that.
+        if viewing {
+            return viewer_overlay(
+                theme,
+                self.size,
+                count,
+                state.pressed,
+                handle,
+                Rc::clone(&self.model),
+            );
+        }
 
         let toolbar = toolbar(
             theme,
@@ -185,6 +228,7 @@ impl StatefulComponent for HomePage {
             metrics,
             scroll,
             metrics.max_scroll(viewport_height),
+            count,
             handle,
             Rc::clone(&self.model),
             visible,
@@ -286,10 +330,12 @@ fn toolbar(
 /// nothing for the element tree to preserve, and building two hundred elements
 /// a frame to hold nothing would be the cost of virtualisation without its
 /// benefit.
+#[allow(clippy::too_many_arguments)]
 fn grid_area(
     metrics: GridMetrics,
     scroll: f32,
     max_scroll: f32,
+    count: usize,
     handle: StateHandle<HomeState>,
     model: Rc<RefCell<Album>>,
     visible: std::ops::Range<usize>,
@@ -297,16 +343,36 @@ fn grid_area(
     let handlers = PointerHandlers::new()
         .with_scroll({
             let handle = handle.clone();
-            move |delta| {
-                let step = delta.dy;
+            move |scroll| {
+                let step = scroll.delta.dy;
                 handle.set_state(move |state| {
                     state.scroll = (state.scroll + step).clamp(0.0, max_scroll);
                 });
             }
         })
+        // A tap opens the photograph it landed on. There is no cell widget to
+        // hang this on -- the grid is one hit target, because building two
+        // hundred elements a frame to hold no state would be the cost of
+        // virtualisation without its benefit -- so the tap arrives here with a
+        // position, and `index_at` is the same arithmetic that drew the cell,
+        // run backwards.
+        .with_tap({
+            let handle = handle.clone();
+            let model = Rc::clone(&model);
+            move |tap| {
+                let at = tap.local_position;
+                let Some(index) = metrics.index_at(at.dx, at.dy, scroll, count) else {
+                    return; // a seam between cells, or past the last photograph
+                };
+                model.borrow_mut().open_viewer(index);
+                handle.set_state(|state| state.revision += 1);
+            }
+        })
         // Dragging scrolls too, so a touchscreen or a trackpad behaves the way
         // the GridView it is being compared against does. The sign is opposite
-        // to the wheel's: a finger moving down pulls the content down.
+        // to the wheel's: a finger moving down pulls the content down. A drag
+        // past the slop is also what stops it being a tap, so scrolling with a
+        // held button does not open whatever it started on.
         .with_drag_update(move |drag| {
             let step = drag.delta.dy;
             handle.set_state(move |state| {
@@ -327,6 +393,220 @@ fn grid_area(
         );
         Pointer::new(GRID_REGION, cells).with_handlers(handlers.clone())
     })
+}
+
+/// The full-image viewer, over everything.
+///
+/// The photograph and its controls are one absolutely positioned stack, for the
+/// same reason the grid is: the transform is already a pair of numbers, and the
+/// controls sit at corners rather than in a flow. The stack hit-tests topmost
+/// first, so the buttons take a press that lands on them and the picture takes
+/// everything else.
+fn viewer_overlay(
+    theme: Rc<Theme>,
+    view: Size,
+    count: usize,
+    pressed: Option<u64>,
+    handle: StateHandle<HomeState>,
+    model: Rc<RefCell<Album>>,
+) -> AnyWidget {
+    let (caption, note, at_first, at_last) = {
+        let album = model.borrow();
+        let index = album.viewer.index().unwrap_or(0);
+        let name = album.viewer.name().unwrap_or("").to_string();
+        // The original's caption, down to the spacing: a name and where it sits
+        // in the folder, which is the only thing that tells you a viewer opened
+        // on the photograph you meant.
+        let caption = format!("{name}   ({}/{count})", index + 1);
+        let note = if album.viewer.failed() {
+            // The same reasons as a placeholder cell: no codec, no file, no
+            // memory. Named rather than silent, because a black screen and a
+            // slow decode look identical.
+            Some(format!("无法打开：{name}"))
+        } else if album.viewer.image().is_none() {
+            Some(String::from("正在打开…"))
+        } else {
+            None
+        };
+        (caption, note, index == 0, index + 1 >= count)
+    };
+
+    let picture = picture_area(view, handle.clone(), Rc::clone(&model));
+    let close = overlay_button(
+        CLOSE_BUTTON,
+        "关闭",
+        pressed,
+        true,
+        handle.clone(),
+        Rc::clone(&model),
+        |album| album.viewer.close(),
+    );
+    let previous = overlay_button(
+        PREV_BUTTON,
+        "上一张",
+        pressed,
+        !at_first,
+        handle.clone(),
+        Rc::clone(&model),
+        |album| album.step_viewer(-1),
+    );
+    let next = overlay_button(
+        NEXT_BUTTON,
+        "下一张",
+        pressed,
+        !at_last,
+        handle,
+        model,
+        |album| album.step_viewer(1),
+    );
+
+    many(vec![picture, close, previous, next], move |children| {
+        let mut children = children.into_iter();
+        let (Some(picture), Some(close), Some(previous), Some(next)) =
+            (children.next(), children.next(), children.next(), children.next())
+        else {
+            return Box::new(Empty);
+        };
+
+        let controls_top = ((view.height - CONTROL_HEIGHT) / 2.0).max(0.0);
+        let right_edge = (view.width - CONTROL_INSET - CONTROL_WIDTH).max(CONTROL_INSET);
+
+        let mut stack = RenderStack::new()
+            .push_positioned(picture, fill(view))
+            .push_positioned(
+                Box::new(
+                    Text::new(caption.clone())
+                        .with_size(14.0)
+                        .with_color(Color::WHITE)
+                        .with_max_lines(1),
+                ),
+                at(
+                    CONTROL_INSET,
+                    CONTROL_INSET + 10.0,
+                    (right_edge - CONTROL_INSET * 2.0).max(1.0),
+                    20.0,
+                ),
+            );
+
+        if let Some(note) = &note {
+            stack = stack.push_positioned(
+                Box::new(
+                    Text::new(note.clone())
+                        .with_size(15.0)
+                        .with_color(theme.text_muted)
+                        .with_max_lines(1)
+                        .centered(),
+                ),
+                at(0.0, (view.height / 2.0 - 11.0).max(0.0), view.width, 22.0),
+            );
+        }
+
+        stack = stack
+            .push_positioned(close, at(right_edge, CONTROL_INSET, CONTROL_WIDTH, CONTROL_HEIGHT))
+            .push_positioned(
+                previous,
+                at(CONTROL_INSET, controls_top, CONTROL_WIDTH, CONTROL_HEIGHT),
+            )
+            .push_positioned(next, at(right_edge, controls_top, CONTROL_WIDTH, CONTROL_HEIGHT));
+
+        Box::new(RenderClipRect::new(stack))
+    })
+}
+
+/// The photograph itself, and the gestures over it.
+fn picture_area(
+    view: Size,
+    handle: StateHandle<HomeState>,
+    model: Rc<RefCell<Album>>,
+) -> AnyWidget {
+    let painting = Rc::clone(&model);
+    let handlers = PointerHandlers::new()
+        // The wheel zooms rather than scrolls, which is the original's
+        // behaviour and is why `ScrollEvent` had to start carrying where the
+        // pointer was: a zoom that ignores it walks towards the top-left corner
+        // and takes what you were looking at with it.
+        .with_scroll({
+            let handle = handle.clone();
+            let model = Rc::clone(&model);
+            move |scroll| {
+                model.borrow_mut().viewer.zoom_notch(
+                    scroll.delta.dy,
+                    scroll.local_position,
+                    view,
+                );
+                handle.set_state(|state| state.revision += 1);
+            }
+        })
+        // A double-click toggles between fitting the window and the
+        // photograph's own pixels. Recognised in the viewer rather than by the
+        // framework, which has no double-tap recogniser.
+        .with_tap({
+            let handle = handle.clone();
+            let model = Rc::clone(&model);
+            move |tap| {
+                let mut guard = model.borrow_mut();
+                if guard.viewer.tapped(tap.local_position) {
+                    guard.viewer.toggle_zoom(tap.local_position, view);
+                    drop(guard);
+                    handle.set_state(|state| state.revision += 1);
+                }
+            }
+        })
+        .with_drag_update(move |drag| {
+            model.borrow_mut().viewer.pan(drag.delta);
+            handle.set_state(|state| state.revision += 1);
+        });
+
+    leaf(move || {
+        let album = painting.borrow();
+        Pointer::new(VIEWER_REGION, album.viewer.layer(view)).with_handlers(handlers.clone())
+    })
+}
+
+/// A control on top of the photograph.
+fn overlay_button(
+    id: u64,
+    label: &'static str,
+    pressed: Option<u64>,
+    enabled: bool,
+    handle: StateHandle<HomeState>,
+    model: Rc<RefCell<Album>>,
+    action: fn(&mut Album),
+) -> AnyWidget {
+    let mut button =
+        Button::new(id, label).with_pressed(pressed == Some(id)).with_enabled(enabled);
+    if enabled {
+        let press_handle = handle.clone();
+        button = button.with_handlers(
+            PointerHandlers::new()
+                .with_tap(move |_| {
+                    action(&mut model.borrow_mut());
+                    handle.set_state(|state| state.revision += 1);
+                })
+                .with_press_change(move |down| {
+                    press_handle.set_state(move |state| {
+                        state.pressed = if down { Some(id) } else { None };
+                    });
+                }),
+        );
+    }
+    component(button)
+}
+
+/// A stack position covering the whole view.
+fn fill(view: Size) -> StackPosition {
+    at(0.0, 0.0, view.width, view.height)
+}
+
+fn at(left: f32, top: f32, width: f32, height: f32) -> StackPosition {
+    StackPosition {
+        left: Some(left),
+        top: Some(top),
+        right: None,
+        bottom: None,
+        width: Some(width),
+        height: Some(height),
+    }
 }
 
 /// Builds the whole screen outside the shell, for the headless render and for
@@ -386,6 +666,42 @@ mod tests {
             pressure: 0.0,
             local_position: at,
         }
+    }
+
+    /// A press and a release in the same place: a tap, as far as the router is
+    /// concerned, because it never travelled past the slop.
+    fn press(at: Offset, change: PointerChange) -> PointerEvent {
+        PointerEvent {
+            view_id: 0,
+            device: 0,
+            pointer_id: 1,
+            change,
+            kind: PointerKind::Mouse,
+            signal_kind: SignalKind::None,
+            buttons: if change == PointerChange::Down { 1 } else { 0 },
+            time_stamp_micros: 0,
+            position: at,
+            delta: Offset::ZERO,
+            scroll_delta: Offset::ZERO,
+            pressure: 1.0,
+            local_position: at,
+        }
+    }
+
+    /// Taps `at` and rebuilds whatever that dirtied, returning the new tree.
+    fn tap(
+        tree: &mut ElementTree,
+        root: &BoxedWidget,
+        router: &mut GestureRouter,
+        at: Offset,
+        size: Size,
+    ) -> BoxedWidget {
+        router.dispatch(root.as_ref(), &press(at, PointerChange::Down));
+        router.dispatch(root.as_ref(), &press(at, PointerChange::Up));
+        tree.rebuild_dirty();
+        let mut rebuilt = tree.build_render_tree().expect("the tree has a root");
+        rebuilt.layout(BoxConstraints::tight(size.width, size.height));
+        rebuilt
     }
 
     #[test]
@@ -475,6 +791,93 @@ mod tests {
             second.len()
         );
         assert!(second.len() < 200, "{} of 5000 wanted at once", second.len());
+    }
+
+    /// A tap, end to end: a real pointer press and release through the real
+    /// router, landing on a grid that has no cell widgets at all -- so what
+    /// turns it into a photograph is `GridMetrics::index_at`, and this is what
+    /// pins that the arithmetic runs backwards as well as forwards.
+    #[test]
+    fn a_tap_on_a_thumbnail_opens_it() {
+        let model = album_of(500);
+        let size = Size::new(900.0, 700.0);
+        let (mut tree, mut root) = mount(Rc::clone(&model), size);
+        root.layout(BoxConstraints::tight(size.width, size.height));
+        assert!(!model.borrow().viewer.is_open(), "the viewer started open");
+
+        let mut router = GestureRouter::new();
+        let metrics = GridMetrics::new(size.width, 500);
+        // The middle of the first cell, in the grid's own coordinates, put back
+        // into the window's by adding the toolbar.
+        let (x, y) = metrics.position(0);
+        let at = Offset::new(
+            x + metrics.cell_width / 2.0,
+            TOOLBAR_HEIGHT + y + grid::CELL_HEIGHT / 2.0,
+        );
+        let root = tap(&mut tree, &root, &mut router, at, size);
+
+        assert_eq!(model.borrow().viewer.index(), Some(0), "the wrong photograph opened");
+
+        // And the overlay has taken the screen: a tap where a different cell
+        // would be does not change which photograph is open, because the grid
+        // is not under it any more.
+        let elsewhere = Offset::new(400.0, TOOLBAR_HEIGHT + 300.0);
+        let _ = tap(&mut tree, &root, &mut router, elsewhere, size);
+        assert_eq!(
+            model.borrow().viewer.index(),
+            Some(0),
+            "the grid was still taking taps behind the viewer"
+        );
+    }
+
+    #[test]
+    fn the_close_button_closes_the_viewer() {
+        let model = album_of(500);
+        let size = Size::new(900.0, 700.0);
+        model.borrow_mut().open_viewer(7);
+
+        let (mut tree, mut root) = mount(Rc::clone(&model), size);
+        root.layout(BoxConstraints::tight(size.width, size.height));
+        assert!(model.borrow().viewer.is_open());
+
+        let mut router = GestureRouter::new();
+        // Where `viewer_overlay` puts it: inset from the top right corner.
+        let at = Offset::new(
+            size.width - CONTROL_INSET - CONTROL_WIDTH / 2.0,
+            CONTROL_INSET + CONTROL_HEIGHT / 2.0,
+        );
+        let _ = tap(&mut tree, &root, &mut router, at, size);
+
+        assert!(!model.borrow().viewer.is_open(), "the close button did not close it");
+    }
+
+    #[test]
+    fn the_next_button_walks_the_folder() {
+        let model = album_of(500);
+        let size = Size::new(900.0, 700.0);
+        model.borrow_mut().open_viewer(0);
+
+        let (mut tree, mut root) = mount(Rc::clone(&model), size);
+        root.layout(BoxConstraints::tight(size.width, size.height));
+
+        let mut router = GestureRouter::new();
+        let next = Offset::new(
+            size.width - CONTROL_INSET - CONTROL_WIDTH / 2.0,
+            size.height / 2.0,
+        );
+        let root = tap(&mut tree, &root, &mut router, next, size);
+        assert_eq!(model.borrow().viewer.index(), Some(1));
+
+        // The first photograph is behind us, so Previous is live now and
+        // takes us back.
+        let previous = Offset::new(CONTROL_INSET + CONTROL_WIDTH / 2.0, size.height / 2.0);
+        let root = tap(&mut tree, &root, &mut router, previous, size);
+        assert_eq!(model.borrow().viewer.index(), Some(0));
+
+        // And at the first photograph it is disabled, so it does nothing
+        // rather than stepping off the front of the folder.
+        let _ = tap(&mut tree, &root, &mut router, previous, size);
+        assert_eq!(model.borrow().viewer.index(), Some(0));
     }
 
     #[test]

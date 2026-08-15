@@ -1,12 +1,12 @@
 //! The C functions in `native/`, and safe wrappers over them.
 //!
-//! The Dart original reached the same two entry points through `dart:ffi`:
+//! The Dart original reached the same entry points through `dart:ffi`:
 //! `DynamicLibrary.open('album_decoder.dll')`, a `lookupFunction` pair per
 //! isolate because function pointers cannot cross an isolate boundary, and
 //! `calloc`/`free` around every call to marshal the out-parameters. None of
 //! that has a counterpart here -- the functions are linked into the executable
 //! and Rust calls them the way it calls anything else -- so what is left is the
-//! two `extern "C"` declarations and the ownership rules around the buffer.
+//! `extern "C"` declarations and the ownership rules around the buffer.
 
 use std::os::raw::c_char;
 
@@ -22,7 +22,17 @@ unsafe extern "C" {
         out_h: *mut i32,
     ) -> i32;
 
-    /// Releases a buffer `album_decode_thumbnail` produced.
+    /// The same, for the viewer: the frame itself rather than the container's
+    /// embedded thumbnail.
+    fn album_decode_full(
+        path: *const u16,
+        max_edge: i32,
+        out_pixels: *mut *mut u8,
+        out_w: *mut i32,
+        out_h: *mut i32,
+    ) -> i32;
+
+    /// Releases a buffer either decoder produced.
     fn album_free(pixels: *mut u8);
 
     /// Shows the system folder picker. Blocking; see the C side for why it
@@ -45,6 +55,24 @@ mod stubs {
         out_w: *mut i32,
         out_h: *mut i32,
     ) -> i32 {
+        unsafe { no_decoder(out_pixels, out_w, out_h) }
+    }
+
+    pub unsafe fn album_decode_full(
+        _path: *const u16,
+        _max_edge: i32,
+        out_pixels: *mut *mut u8,
+        out_w: *mut i32,
+        out_h: *mut i32,
+    ) -> i32 {
+        unsafe { no_decoder(out_pixels, out_w, out_h) }
+    }
+
+    unsafe fn no_decoder(
+        out_pixels: *mut *mut u8,
+        out_w: *mut i32,
+        out_h: *mut i32,
+    ) -> i32 {
         unsafe {
             *out_pixels = std::ptr::null_mut();
             *out_w = 0;
@@ -61,11 +89,11 @@ mod stubs {
 }
 
 #[cfg(test)]
-use stubs::{album_decode_thumbnail, album_free, album_pick_folder};
+use stubs::{album_decode_full, album_decode_thumbnail, album_free, album_pick_folder};
 
-/// A decoded thumbnail: tightly packed premultiplied RGBA, ready to hand to
+/// A decoded image: tightly packed premultiplied RGBA, ready to hand to
 /// `Image::from_pixels` without touching a byte of it.
-pub struct Thumbnail {
+pub struct Pixels {
     pub pixels: Vec<u8>,
     pub width: i32,
     pub height: i32,
@@ -79,7 +107,7 @@ pub struct Thumbnail {
 /// Returns None when the file is not an image, is corrupt, or is a format the
 /// system has no codec for -- an HEIC without the HEVC extensions installed
 /// being the common one.
-pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Thumbnail> {
+pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Pixels> {
     let wide = to_utf16(path);
     let mut pixels: *mut u8 = std::ptr::null_mut();
     let mut width: i32 = 0;
@@ -88,6 +116,34 @@ pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Thu
     let status = unsafe {
         album_decode_thumbnail(wide.as_ptr(), target_width, &mut pixels, &mut width, &mut height)
     };
+    collect(status, pixels, width, height)
+}
+
+/// Decodes the frame itself, for the viewer: the same pipeline without the
+/// embedded-thumbnail fast path, scaled down only if it is larger than
+/// `max_edge`.
+///
+/// Blocking, and far more so than [`decode_thumbnail`] -- a modern phone
+/// photograph is tens of megapixels. It runs on a thread of its own; see
+/// `viewer::Viewer::open`.
+pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
+    let wide = to_utf16(path);
+    let mut pixels: *mut u8 = std::ptr::null_mut();
+    let mut width: i32 = 0;
+    let mut height: i32 = 0;
+
+    let status =
+        unsafe { album_decode_full(wide.as_ptr(), max_edge, &mut pixels, &mut width, &mut height) };
+    collect(status, pixels, width, height)
+}
+
+/// Takes ownership of what a decoder produced, or frees it and reports nothing.
+///
+/// # Safety
+///
+/// `pixels` is either null or a buffer one of the two decoders allocated with
+/// the dimensions it reported alongside it. Nothing else may be passed here.
+fn collect(status: i32, pixels: *mut u8, width: i32, height: i32) -> Option<Pixels> {
     if status != 0 || pixels.is_null() || width <= 0 || height <= 0 {
         // A non-zero status can still have left a buffer behind if the decode
         // failed after the allocation, so it is freed either way.
@@ -104,7 +160,7 @@ pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Thu
     let copied = unsafe { std::slice::from_raw_parts(pixels, length) }.to_vec();
     unsafe { album_free(pixels) };
 
-    Some(Thumbnail { pixels: copied, width, height })
+    Some(Pixels { pixels: copied, width, height })
 }
 
 /// Shows the system folder picker and returns what was chosen, or None if the
