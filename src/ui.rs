@@ -81,11 +81,11 @@ pub fn album_theme() -> Theme {
 /// What the page remembers between frames.
 #[derive(Default)]
 pub struct HomeState {
-    /// Scroll offset in logical pixels. Clamped against the content on every
-    /// build, because the album grows while it is being scrolled -- an offset
-    /// that was in range when the wheel turned may not be by the frame that
-    /// shows it.
-    pub scroll: f32,
+    /// Where the grid is scrolled to, and the fling that keeps it moving after
+    /// a finger lifts. Clamped against the content on every build, because the
+    /// album grows while it is being scrolled -- an offset that was in range
+    /// when the wheel turned may not be by the frame that shows it.
+    pub scroll: Scroll,
     /// Which button is held, if any. One field for the whole screen, which is
     /// the convention [`Button::wired`] documents.
     pub pressed: Option<u64>,
@@ -184,6 +184,15 @@ struct HomePage {
 impl StatefulComponent for HomePage {
     type State = HomeState;
 
+    /// Moves a fling on, and asks for another frame while one is in flight.
+    ///
+    /// The only animation on this page. Everything else here changes because
+    /// something happened -- a photograph finished decoding, a folder was
+    /// picked -- and the frame that shows it is asked for by whatever did it.
+    fn advance(&self, state: &mut HomeState, frame_time_micros: i64) -> bool {
+        state.scroll.advance(frame_time_micros)
+    }
+
     fn build(
         &self,
         state: &HomeState,
@@ -204,7 +213,12 @@ impl StatefulComponent for HomePage {
             let count = album.photos.len();
 
             let metrics = GridMetrics::new(self.size.width, count);
-            let scroll = state.scroll.clamp(0.0, metrics.max_scroll(viewport_height));
+            // Told rather than measured: the grid is drawn by arithmetic
+            // rather than laid out as widgets, so nothing hands the extent
+            // back the way a ListView would. A fling has to be clamped against
+            // the same number the drag is.
+            state.scroll.set_extent(metrics.max_scroll(viewport_height));
+            let scroll = state.scroll.offset.clamp(0.0, metrics.max_scroll(viewport_height));
             let rows = metrics.visible_rows(scroll, viewport_height);
             let visible = metrics.indices(rows.clone(), count);
 
@@ -260,7 +274,6 @@ impl StatefulComponent for HomePage {
         let grid = grid_area(
             metrics,
             scroll,
-            metrics.max_scroll(viewport_height),
             count,
             handle,
             Rc::clone(&self.model),
@@ -363,11 +376,9 @@ fn toolbar(
 /// nothing for the element tree to preserve, and building two hundred elements
 /// a frame to hold nothing would be the cost of virtualisation without its
 /// benefit.
-#[allow(clippy::too_many_arguments)]
 fn grid_area(
     metrics: GridMetrics,
     scroll: f32,
-    max_scroll: f32,
     count: usize,
     handle: StateHandle<HomeState>,
     model: Rc<RefCell<Album>>,
@@ -378,9 +389,17 @@ fn grid_area(
             let handle = handle.clone();
             move |scroll| {
                 let step = scroll.delta.dy;
-                handle.set_state(move |state| {
-                    state.scroll = (state.scroll + step).clamp(0.0, max_scroll);
-                });
+                handle.set_state(move |state| state.scroll.scroll_by(step));
+            }
+        })
+        // A finger landing on a moving grid stops it there, rather than
+        // waiting to see whether the press becomes a drag. Two hundred
+        // photographs is a long way to fling, and a fling that cannot be
+        // caught is a list that has to be waited out.
+        .with_pointer_down({
+            let handle = handle.clone();
+            move |_| {
+                handle.set_state(|state| state.scroll.stop());
             }
         })
         // A tap opens the photograph it landed on. There is no cell widget to
@@ -406,11 +425,19 @@ fn grid_area(
         // to the wheel's: a finger moving down pulls the content down. A drag
         // past the slop is also what stops it being a tap, so scrolling with a
         // held button does not open whatever it started on.
-        .with_drag_update(move |drag| {
-            let step = drag.delta.dy;
-            handle.set_state(move |state| {
-                state.scroll = (state.scroll - step).clamp(0.0, max_scroll);
-            });
+        .with_drag_update({
+            let handle = handle.clone();
+            move |drag| {
+                let step = drag.delta.dy;
+                handle.set_state(move |state| state.scroll.scroll_by(-step));
+            }
+        })
+        // And letting go throws the grid, which is the whole difference
+        // between a list that feels like the platform's and one that stops
+        // dead under the finger. The sign is the drag's, for the same reason.
+        .with_drag_end(move |end| {
+            let velocity = end.velocity.dy;
+            handle.set_state(move |state| state.scroll.fling(-velocity));
         });
 
     leaf(move || {
@@ -824,6 +851,92 @@ mod tests {
             second.len()
         );
         assert!(second.len() < 200, "{} of 5000 wanted at once", second.len());
+    }
+
+    /// One touch event of a flick, at a stated moment. The clock is the point:
+    /// a fling is measured in pixels per second, and without timestamps there
+    /// is no second.
+    fn touch(at: Offset, change: PointerChange, delta: Offset, micros: i64) -> PointerEvent {
+        PointerEvent {
+            view_id: 0,
+            device: 0,
+            pointer_id: 1,
+            change,
+            kind: PointerKind::Touch,
+            signal_kind: SignalKind::None,
+            buttons: if change == PointerChange::Up { 0 } else { 1 },
+            time_stamp_micros: micros,
+            position: at,
+            delta,
+            scroll_delta: Offset::ZERO,
+            pressure: 1.0,
+            local_position: at,
+        }
+    }
+
+    /// A flick, end to end: the grid has to keep moving after the finger has
+    /// gone, and then stop asking for frames.
+    ///
+    /// This is the one thing about touch scrolling that a wheel test cannot
+    /// cover -- a wheel notch is over the instant it arrives -- and it is what
+    /// a phone shows immediately: a grid that stops dead where the finger left
+    /// it looks broken next to anything else on the device.
+    #[test]
+    fn a_flick_keeps_the_grid_moving_after_the_finger_lifts() {
+        let model = album_of(5_000);
+        let size = Size::new(900.0, 700.0);
+        let (mut tree, mut root) = mount(Rc::clone(&model), size);
+        root.layout(BoxConstraints::tight(size.width, size.height));
+
+        let mut router = GestureRouter::new();
+        let x = size.width / 2.0;
+        let mut y = TOOLBAR_HEIGHT + 500.0;
+        let mut now = 1_000_000;
+        let down = touch(Offset::new(x, y), PointerChange::Down, Offset::ZERO, now);
+        router.dispatch(root.as_ref(), &down);
+        // Eight 60Hz frames, 40 logical pixels each: 2400 pixels a second, a
+        // brisk but ordinary flick.
+        for _ in 0..8 {
+            now += 16_667;
+            y -= 40.0;
+            let step = Offset::new(0.0, -40.0);
+            let moved = touch(Offset::new(x, y), PointerChange::Move, step, now);
+            router.dispatch(root.as_ref(), &moved);
+        }
+        now += 16_667;
+        let up = touch(Offset::new(x, y), PointerChange::Up, Offset::ZERO, now);
+        router.dispatch(root.as_ref(), &up);
+
+        // What the finger itself moved.
+        tree.rebuild_dirty();
+        let mut root = tree.build_render_tree().expect("the tree has a root");
+        root.layout(BoxConstraints::tight(size.width, size.height));
+        let dragged = model.borrow().thumbnails.window().to_vec();
+
+        assert!(
+            tree.advance_frame(now),
+            "letting go of a flick should have left something moving"
+        );
+
+        let mut frames = 1;
+        loop {
+            tree.rebuild_dirty();
+            let mut rebuilt = tree.build_render_tree().expect("the tree has a root");
+            rebuilt.layout(BoxConstraints::tight(size.width, size.height));
+            now += 16_667;
+            frames += 1;
+            assert!(frames < 300, "a fling should not still be going five seconds later");
+            if !tree.advance_frame(now) {
+                break;
+            }
+        }
+        assert!(frames > 20, "a fling should last some frames, not {frames}");
+
+        tree.rebuild_dirty();
+        let mut settled = tree.build_render_tree().expect("the tree has a root");
+        settled.layout(BoxConstraints::tight(size.width, size.height));
+        let flung = model.borrow().thumbnails.window().to_vec();
+        assert_ne!(dragged, flung, "the grid stopped the moment the finger did");
     }
 
     /// A tap, end to end: a real pointer press and release through the real
