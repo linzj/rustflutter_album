@@ -8,9 +8,10 @@
 //! and Rust calls them the way it calls anything else -- so what is left is the
 //! `extern "C"` declarations and the ownership rules around the buffer.
 
+#[cfg(any(windows, test))]
 use std::os::raw::c_char;
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 unsafe extern "C" {
     /// Decodes a thumbnail for a UTF-16 path. Returns 0 and a malloc'd
     /// premultiplied-RGBA buffer on success, an HRESULT otherwise.
@@ -107,6 +108,12 @@ pub struct Pixels {
 /// Returns None when the file is not an image, is corrupt, or is a format the
 /// system has no codec for -- an HEIC without the HEVC extensions installed
 /// being the common one.
+#[cfg(not(windows))]
+pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Pixels> {
+    portable::decode(path, target_width)
+}
+
+#[cfg(windows)]
 pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Pixels> {
     let wide = to_utf16(path);
     let mut pixels: *mut u8 = std::ptr::null_mut();
@@ -126,6 +133,12 @@ pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Pix
 /// Blocking, and far more so than [`decode_thumbnail`] -- a modern phone
 /// photograph is tens of megapixels. It runs on a thread of its own; see
 /// `viewer::Viewer::open`.
+#[cfg(not(windows))]
+pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
+    portable::decode(path, max_edge)
+}
+
+#[cfg(windows)]
 pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
     let wide = to_utf16(path);
     let mut pixels: *mut u8 = std::ptr::null_mut();
@@ -143,6 +156,7 @@ pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
 ///
 /// `pixels` is either null or a buffer one of the two decoders allocated with
 /// the dimensions it reported alongside it. Nothing else may be passed here.
+#[cfg(any(windows, test))]
 fn collect(status: i32, pixels: *mut u8, width: i32, height: i32) -> Option<Pixels> {
     if status != 0 || pixels.is_null() || width <= 0 || height <= 0 {
         // A non-zero status can still have left a buffer behind if the decode
@@ -168,6 +182,12 @@ fn collect(status: i32, pixels: *mut u8, width: i32, height: i32) -> Option<Pixe
 ///
 /// Blocks for as long as the dialog is up. Call it on a thread that has nothing
 /// else to do -- see `Album::pick_folder`.
+#[cfg(not(windows))]
+pub fn pick_folder() -> Option<std::path::PathBuf> {
+    portable::default_folder()
+}
+
+#[cfg(windows)]
 pub fn pick_folder() -> Option<std::path::PathBuf> {
     // MAX_PATH is not the limit on a long-path-aware Windows, and a picked
     // folder can be deeper than 260 characters. 4 KiB is past anything the
@@ -192,7 +212,131 @@ fn to_utf16(path: &std::path::Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn to_utf16(path: &std::path::Path) -> Vec<u16> {
     path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The decoder for platforms with no system codec to reach.
+///
+/// Windows has WIC: a system component that decodes every format the machine
+/// knows, and -- the part that matters for an album -- reads the reduced-size
+/// copy a camera embeds in a JPEG rather than the frame itself. There is no
+/// equivalent to reach from a plain Rust process elsewhere: Android's is
+/// `BitmapFactory`, which is Java, and reaching it would mean this example
+/// carrying Java of its own and so its own Activity.
+///
+/// So this decodes in Rust, and pays for it: the frame is decoded at full size
+/// and then scaled down, where WIC would have decoded straight to the size
+/// asked for. That is a few tens of milliseconds and a few tens of megabytes
+/// per photograph, on a worker thread, and it is why `image` is the only crate
+/// this application depends on.
+#[cfg(not(windows))]
+mod portable {
+    use std::path::{Path, PathBuf};
+
+    use super::Pixels;
+
+    /// Decodes `path`, scaled so its longest edge is at most `max_edge`.
+    ///
+    /// The same contract as the Windows decoder: premultiplied RGBA, tightly
+    /// packed, or None for anything that is not an image this build can read.
+    pub fn decode(path: &Path, max_edge: i32) -> Option<Pixels> {
+        let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let decoded = reader.decode().ok()?;
+
+        let (width, height) = (decoded.width(), decoded.height());
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let longest = width.max(height);
+        let scaled = if max_edge > 0 && longest > max_edge as u32 {
+            let ratio = max_edge as f64 / longest as f64;
+            decoded.resize(
+                ((width as f64 * ratio).round() as u32).max(1),
+                ((height as f64 * ratio).round() as u32).max(1),
+                // Triangle rather than Lanczos: this runs once per photograph
+                // on a worker thread, and at thumbnail size the difference is
+                // not visible while the cost is.
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            decoded
+        };
+
+        let mut rgba = scaled.to_rgba8();
+        // Premultiplied, because that is what the engine's own decoder produces
+        // and what `rf_image_from_pixels` documents. A PNG with soft edges
+        // drawn without this has a halo.
+        for pixel in rgba.pixels_mut() {
+            let alpha = pixel[3] as u32;
+            if alpha != 255 {
+                for channel in 0..3 {
+                    pixel[channel] = ((pixel[channel] as u32 * alpha + 127) / 255) as u8;
+                }
+            }
+        }
+
+        Some(Pixels {
+            width: rgba.width() as i32,
+            height: rgba.height() as i32,
+            pixels: rgba.into_raw(),
+        })
+    }
+
+    /// Where the photographs are, with nothing to ask.
+    ///
+    /// There is no folder picker here. Android has no dialog an application can
+    /// open without an Activity of its own, and the reader of this example is
+    /// not choosing a folder so much as looking for one that has photographs in
+    /// it. So this looks, in the order a person would:
+    ///
+    ///   * `ALBUM_FOLDER`, so a run can be pointed anywhere;
+    ///   * this application's own external files directory, which needs no
+    ///     permission and is where `adb push` can put a test set;
+    ///   * the shared Pictures and DCIM folders, which need one.
+    pub fn default_folder() -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(named) = std::env::var("ALBUM_FOLDER") {
+            candidates.push(PathBuf::from(named));
+        }
+        // What the host was told by Android and put in the environment. Working
+        // the path out by hand instead does not work: a directory under
+        // `Android/data` that the application did not have Android create is
+        // one the application cannot list, whatever its name says.
+        for variable in ["RUSTFLUTTER_EXTERNAL_FILES_DIR", "RUSTFLUTTER_FILES_DIR"] {
+            if let Ok(directory) = std::env::var(variable) {
+                if !directory.is_empty() {
+                    candidates.push(PathBuf::from(&directory).join("Pictures"));
+                    candidates.push(PathBuf::from(directory));
+                }
+            }
+        }
+        candidates.push(PathBuf::from("/sdcard/Pictures"));
+        candidates.push(PathBuf::from("/sdcard/DCIM"));
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(home).join("Pictures"));
+        }
+        // Reported, because "which folder" is the first thing anyone asks when
+        // an album comes up empty, and on Android nobody chose it.
+        for candidate in &candidates {
+            let entries = std::fs::read_dir(candidate)
+                .map(|entries| entries.count())
+                .unwrap_or(usize::MAX);
+            println!(
+                "album: {} -- {}",
+                candidate.display(),
+                match entries {
+                    usize::MAX => String::from("cannot be read"),
+                    count => format!("{count} entries"),
+                }
+            );
+        }
+        candidates.into_iter().find(|path| {
+            // Readable, not merely present: a directory that exists and cannot
+            // be listed is worse than one that is not there, because the album
+            // opens on it and shows nothing.
+            std::fs::read_dir(path).map(|mut entries| entries.next().is_some()).unwrap_or(false)
+        })
+    }
 }

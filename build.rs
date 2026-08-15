@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
 const DEFAULT_ENGINE_OUT: &str = r"K:/rustflutter/src/out/host_release";
 
 fn main() {
+    // Which platform the *output* is for, which is not the one this script is
+    // running on when the target is Android.
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target == "android" {
+        build_android();
+        return;
+    }
+
     let engine = std::env::var("RUSTFLUTTER_ENGINE_OUT")
         .unwrap_or_else(|_| DEFAULT_ENGINE_OUT.to_string());
     let engine = PathBuf::from(engine);
@@ -55,6 +63,87 @@ fn main() {
     copy_icu(&engine);
 
     build_native();
+}
+
+/// Links the Android engine, which differs from the desktop one in three ways.
+///
+///   * The archive is `librustflutter_engine.a`, from an Android output
+///     directory. `RUSTFLUTTER_ENGINE_OUT` says which; there is no default,
+///     because unlike the desktop there is no single obvious one -- the ABI is
+///     part of the answer.
+///
+///   * It is whole-archived. The application never calls the host's JNI
+///     entry points -- Android does, by name, after `System.loadLibrary` --
+///     so nothing references them and the linker would drop every one.
+///     The engine's own build whole-archives for the same reason.
+///
+///   * There is no C++ of this application's own to compile. The decoder here
+///     is Rust (see src/native.rs), so `native/` is a Windows-only directory.
+fn build_android() {
+    let Ok(engine) = std::env::var("RUSTFLUTTER_ENGINE_OUT") else {
+        panic!(
+            "Set RUSTFLUTTER_ENGINE_OUT to an Android engine output directory, 
+             for example K:/rustflutter/src/out/android_release_arm64, and build 
+             it with:
+  ninja -C <that directory> flutter/rust:rustflutter_engine"
+        );
+    };
+    let engine = PathBuf::from(engine);
+    let archive = engine.join("obj/flutter/rust/librustflutter_engine.a");
+    if !archive.exists() {
+        panic!(
+            "the engine archive is not built:
+  {}
+
+Build it with:
+               ninja -C {} flutter/rust:rustflutter_engine",
+            archive.display(),
+            engine.display()
+        );
+    }
+
+    println!("cargo:rerun-if-changed={}", archive.display());
+    println!("cargo:rerun-if-env-changed=RUSTFLUTTER_ENGINE_OUT");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        engine.join("obj/flutter/rust").display()
+    );
+    println!("cargo:rustc-link-lib=static:+whole-archive=rustflutter_engine");
+
+    // What the engine's own Android link line asks for, plus the unwinder that
+    // Rust's standard library needs and nothing else here pulls in.
+    for lib in ["android", "EGL", "GLESv2", "log"] {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
+    if let Some(runtime) = ndk_runtime_dir() {
+        println!("cargo:rustc-link-search=native={}", runtime.display());
+        println!("cargo:rustc-link-lib=static=unwind");
+    }
+}
+
+/// Where the NDK keeps libunwind.
+///
+/// The linker is the engine's clang rather than the NDK's -- see
+/// .cargo/config.toml -- so its own resource directory has no Android runtime
+/// in it, and the NDK's has to be found separately. `ANDROID_NDK_HOME` is the
+/// conventional name for it and is set alongside the linker.
+fn ndk_runtime_dir() -> Option<PathBuf> {
+    let triple = std::env::var("TARGET").ok()?;
+    let ndk = PathBuf::from(std::env::var("ANDROID_NDK_HOME").ok()?);
+    let toolchain = ndk.join("toolchains/llvm/prebuilt/windows-x86_64");
+    let arch = match triple.split('-').next()? {
+        "aarch64" => "aarch64",
+        "armv7" => "arm",
+        "x86_64" => "x86_64",
+        "i686" => "i386",
+        other => other,
+    };
+    let clang = std::fs::read_dir(toolchain.join("lib/clang")).ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .next()?;
+    let directory = clang.join("lib/linux").join(arch);
+    directory.is_dir().then_some(directory)
 }
 
 /// The album's own C++: WIC thumbnail decoding and the folder picker.

@@ -1,0 +1,11 @@
+# The JNI entry points, kept exported.
+#
+# rustc gives a cdylib a version script of its own that lists the crate's
+# `#[no_mangle]` items and localises everything else -- which is every symbol
+# the C++ engine archive brought with it, including the ones Android looks up
+# by name after System.loadLibrary. This second script names them back.
+{
+  global:
+    JNI_OnLoad;
+    Java_io_flutter_rustflutter_*;
+};

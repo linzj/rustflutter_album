@@ -5,11 +5,34 @@ name = "rustflutter_album"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+# Named apart from the package so that the library and the binary do not fight
+# over `rustflutter_album.pdb` on Windows, where both would otherwise want it.
+# On Android this is also what `System.loadLibrary` is given: `libalbum.so`.
+name = "album"
+# `cdylib` for Android, where the application is a shared library the Activity
+# loads rather than a program the system starts; `lib` so that src/main.rs can
+# call into it on a desktop. One source tree, two ways of being started.
+crate-type = ["lib", "cdylib"]
+
 [dependencies]
 # The framework, by path. It is compiled from source along with this crate, so
 # the application and the framework are one Rust compilation; what is linked in
 # rather than compiled is the C++ engine underneath them -- see build.rs.
 rustflutter = { path = "K:/rustflutter/src/flutter/rust/rustflutter" }
+
+[target.'cfg(not(windows))'.dependencies]
+# The decoder. On Windows this is WIC, reached through native/album_native_win.cc
+# -- the system codec, the embedded thumbnail fast path, and nothing to build.
+# Everywhere else there is no such thing to reach, so the decode is done here.
+# See src/native.rs.
+image = { version = "0.25", default-features = false, features = [
+  "jpeg",
+  "png",
+  "webp",
+  "gif",
+  "bmp",
+] }
 
 [build-dependencies]
 # Compiles native/album_native_win.cc -- the WIC thumbnail decoder and the

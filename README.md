@@ -66,6 +66,59 @@ The linker can also be set without editing, via
 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`. Cargo has no way to resolve a
 path dependency from an environment variable, so that one has to be edited.
 
+### On Android
+
+The same album, packaged as an APK. Three things differ, and each is why the
+last commit touched the files it did:
+
+- **It is a shared library, not a program.** An Activity owns the process, so
+  the entry point is `rustflutter_app_main` in `src/lib.rs` and `src/main.rs`
+  is four lines that exist only for the desktop. Hence
+  `crate-type = ["lib", "cdylib"]`.
+
+- **The JNI entry points have to be named back.** rustc gives a cdylib a
+  version script listing the crate's own exports and localising everything
+  else -- which is every symbol the engine archive brought with it, including
+  the fourteen Android looks up after `System.loadLibrary`.
+  `native/android_exports.map` is a second version script that exports them.
+
+- **The decoder is Rust.** On Windows it is WIC: a system component that reads
+  the reduced-size copy a camera embeds in a JPEG rather than decoding the
+  frame. Android's equivalent is `BitmapFactory`, which is Java, and reaching
+  it would mean this example carrying an Activity of its own. So `image`
+  decodes and then scales, which costs a full-size decode per thumbnail on a
+  worker thread. It is the only crate this application depends on.
+
+```sh
+cd K:/rustflutter/src
+ninja -C out/android_release_arm64 flutter/rust:rustflutter_engine
+
+cd E:/sources/winui3album/rustflutter_album
+RUSTFLUTTER_ENGINE_OUT=K:/rustflutter/src/out/android_release_arm64     cargo build --release --target aarch64-linux-android
+
+python K:/rustflutter/src/flutter/rust/host/tools/make_apk.py     --name album --abi arm64-v8a --label "高密度相册"     --library target/aarch64-linux-android/release/libalbum.so     --java K:/rustflutter/src/flutter/rust/host/android     --icu K:/rustflutter/src/out/android_release_arm64/icudtl.dat     --output target/apk/album.apk     --sdk "$ANDROID_SDK_ROOT" --java-home "$JAVA_HOME"
+```
+
+The linker there is the *engine's* clang rather than the NDK's, because the
+engine archive holds LLVM bitcode and bitcode is only readable by the compiler
+that wrote it. See `.cargo/config.toml`.
+
+There is no folder picker: Android has no dialog an application can open
+without an Activity of its own. So the album looks instead, in the order a
+person would -- `ALBUM_FOLDER`, then its own external files directory, then the
+shared Pictures and DCIM -- and opens on the first one that has anything in it,
+printing every candidate it considered. Put photographs where it can see them
+with:
+
+```sh
+adb push photos/. /sdcard/Android/data/io.flutter.rustflutter.album/files/Pictures/
+```
+
+That directory has to be one Android created, which it does the first time the
+Activity asks for it. One made by hand under `Android/data` cannot be listed by
+the application it is named after.
+
+
 ## The viewer
 
 Clicking a thumbnail opens the photograph over the whole window: fitted and
