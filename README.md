@@ -74,6 +74,16 @@ between fitted and its own pixels, Escape to close, the arrow keys to step, and
 Previous / Next / Close along the edges. The original's geometry, down to the
 zoom limits.
 
+Resizing the window refits a photograph the reader has not zoomed into, and
+leaves one they have exactly where they put it — the original's rule, from
+`OnViewerCanvasSizeChanged`. It is asked slightly differently, though. The
+original compares the current zoom against the fit for the *new* window, which
+answers correctly while the window grows and wrongly while it shrinks: a fitted
+photograph looks zoomed in when measured against a smaller window, so dragging
+the original's window narrower leaves the picture at its old size, spilling past
+the edges. Here the transform remembers the window it was made for and the
+question is asked of that, which answers both directions.
+
 The three key bindings are the original's three, from its `OnViewerKeyDown`,
 and they arrive somewhere different. There the handler hangs off the overlay's
 `KeyDown` and is reached through focus; here there is no focus tree, so
@@ -146,6 +156,7 @@ turned into something rather than nothing.
 | a `Tapped` handler per cell | `GridMetrics::index_at` | There are no cell widgets, so the tap lands on the grid and the layout arithmetic runs backwards |
 | `PointerWheelChanged` with a position | `ScrollEvent` | The framework's scroll callback carried only a delta; a zoom about the pointer needs where, so it now carries both |
 | `KeyDown` on the focused overlay | `Application::on_key` | No key reached Rust at all; added to the engine as a platform message on `flutter/keydata`, the way every Flutter embedder sends one |
+| `SizeChanged` on the viewer canvas | `Viewer::fit_if_needed` | There is no per-element size event; `build` runs again on a resize, so the refit happens where the size arrives |
 | `CanvasSwapChain` + `ColorManagementEffect` | — | Not portable. See [The viewer](#the-viewer) |
 
 ### The cancellation token that disappeared
@@ -182,7 +193,7 @@ src/
 └── native/        WIC decoding and the folder picker
 ```
 
-54 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
+57 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
 arithmetic, the scroll, the viewer's transform and the key bindings — including
 a wheel and a tap dispatched through the real gesture router, which is what pins
 the two claims that are easy to assert and hard to keep true: that scrolling
