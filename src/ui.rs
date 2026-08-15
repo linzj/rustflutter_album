@@ -111,13 +111,24 @@ impl WidgetApplication for AlbumApp {
     }
 
     fn build(&mut self, context: &rustflutter::app::BuildContext) -> AnyWidget {
+        // On a phone the status bar and the gesture bar are drawn over the
+        // window, so the page is inset by what they cover -- and it has to be
+        // told the size it is actually getting, because it lays the grid out
+        // from that number rather than from the constraints it is handed.
+        // On Windows every inset is zero and this is the window size, as it
+        // was before.
+        let padding = context.metrics.padding();
+        let size = Size::new(
+            (context.size.width - padding.horizontal()).max(0.0),
+            (context.size.height - padding.vertical()).max(0.0),
+        );
         provide(
             album_theme(),
-            stateful(HomePage {
-                size: context.size,
+            component(SafeArea::new(stateful(HomePage {
+                size,
                 model: Rc::clone(&self.model),
                 sink: Rc::clone(&self.sink),
-            }),
+            }))),
         )
     }
 
