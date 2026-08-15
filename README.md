@@ -1,0 +1,156 @@
+# rustflutter_album
+
+A high-density photo album: point it at a folder and it shows every photograph
+in it as a scrolling grid of thumbnails.
+
+<p align="center">
+  <img src="docs/album.png" width="70%">
+</p>
+
+Ported from `../flutter_album`, which was itself ported from `../WinUI3Album` —
+the same application written three times, so that what differs between them is
+the framework and not the problem. An application that already existed, with
+requirements decided before the framework was.
+
+```sh
+cargo run --release                          # opens empty; pick a folder
+cargo run --release -- D:\Photos             # opens that folder
+cargo run --release -- --png out.png D:\Photos    # one frame, headless
+cargo test
+```
+
+## Building
+
+An ordinary Cargo project. It is **not** part of the rustflutter repository and
+not a GN target — an application is not engine code, and putting one in the
+engine tree would mean every engine upgrade had to carry it.
+
+What makes that possible is that the engine build produces a single archive
+holding all of its C++, which `build.rs` links against:
+
+```sh
+cd K:\rustflutter\src
+vpython3 flutter/tools/gn --runtime-mode=release --no-rbe
+ninja -C out/host_release flutter/rust:rustflutter_engine
+```
+
+`build.rs` then points rustc at that archive and copies `icudtl.dat` next to the
+executable. `RUSTFLUTTER_ENGINE_OUT` overrides which build is used.
+
+It has to be a **release** engine build: everything links the static CRT
+(`/MT`), which is what rustc uses, and a debug engine build uses `/MTd`
+instead. Mixing them fails with every CRT symbol defined twice.
+
+Scaffolded with `rustflutter create rustflutter_album --path E:/sources/winui3album`.
+
+### On another machine
+
+A generated project is bound to the checkout it was generated against, so a
+fresh clone has three paths to point at a local one. Two are edits and one is
+an environment variable:
+
+| Where | What |
+|---|---|
+| `Cargo.toml` | `rustflutter = { path = ... }` -- the framework crate in your checkout |
+| `.cargo/config.toml` | `linker` -- `lld-link.exe` under `flutter/buildtools` |
+| `build.rs` | `DEFAULT_ENGINE_OUT`, or set `RUSTFLUTTER_ENGINE_OUT` instead of editing |
+
+The linker can also be set without editing, via
+`CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`. Cargo has no way to resolve a
+path dependency from an environment variable, so that one has to be edited.
+
+## What it has to get right
+
+Four things, and all four are about a folder being larger than a screen.
+
+**Only the visible rows exist.** A phone backup holds a hundred thousand files
+and the window shows two hundred. `grid.rs` computes which rows intersect the
+viewport from the scroll offset and builds those; the rest are arithmetic that
+was never performed. `GridView.builder` and `ItemsRepeater` do the same thing
+by asking a delegate for the children a sliver overlaps and recycling the ones
+that leave — here the visible range is a value, recomputed each frame, because
+the framework rebuilds the tree every frame anyway.
+
+**Decoding never touches the UI thread.** `thumbnails.rs` runs a pool of worker
+threads over the platform decoder and hands back plain bytes; the UI thread
+turns those into engine images and nothing else. A single thumbnail is a
+millisecond or two, and a screenful on the UI thread would be a second of
+frozen window.
+
+**What is wanted is bounded by the screen.** Each frame the grid replaces the
+decode queue with exactly the photographs in the window, plus two rows of
+overscan. Scrolling past a thousand thumbnails does not queue a thousand
+decodes: it queues, and forgets, a screenful at a time.
+
+**Memory is flat.** The thumbnail cache holds 800 entries and evicts the least
+recently drawn. A folder of five hundred photographs and a folder of five
+hundred thousand cost the same to have open.
+
+## What the port had to build
+
+The Dart version leaned on four things this framework does not have, and each
+one turned into something rather than nothing.
+
+| Dart | Here | Why it is different, not just rewritten |
+|---|---|---|
+| `GridView.builder` | `grid.rs` | The window is arithmetic, not widget lifecycle |
+| `Isolate` + `SendPort` | `scanner.rs`, `thumbnails.rs` | Threads and channels; cancellation is a generation counter, not `Isolate.kill` |
+| `dart:ffi` + `album_decoder.dll` | `native/` | Compiled straight into the binary by `cc` — nothing to load, nothing to ship beside it |
+| `decodeImageFromPixels` | `rf_image_from_pixels` | The one thing added to rustflutter itself |
+| `file_picker` | `native::pick_folder` | `IFileOpenDialog` on a thread of its own, so the album keeps drawing behind it |
+
+### The cancellation token that disappeared
+
+The Dart version threaded a `CancelToken` through every layer, and dispatched
+its decode queue LIFO. Both existed for the same reason: a `PhotoItem` learned
+it was wanted when its cell was constructed and unwanted when the cell was
+disposed, so a request in flight had to be cancellable, and a freed worker had
+to prefer the newest request over a backlog of rows the reader had already
+scrolled past.
+
+Neither survives here, and not because they were dropped. When the wanted set
+is recomputed every frame, a request that stops being wanted stops being in the
+queue — which is what cancelling it was for, and is free. And a queue that is
+replaced rather than appended to cannot hold a backlog, so there is no backlog
+to prefer against and it can be first-row-first. LIFO was the right answer to a
+question this design does not ask.
+
+The one thing that does survive is that a decode already handed to a worker
+runs to completion: it has been paid for, and caching the result is cheaper
+than deciding not to.
+
+## Layout
+
+```
+src/
+├── main.rs        entry point, arguments, the headless render
+├── album.rs       the model: a folder, its photographs, the pipeline
+├── scanner.rs     the folder walk, on a thread, in batches
+├── thumbnails.rs  the decode pool, the queue and the bounded cache
+├── grid.rs        the virtualisation arithmetic and the cells
+├── ui.rs          the toolbar, the scrolling, the wiring to the frame loop
+└── native/        WIC thumbnail decoding and the folder picker
+```
+
+30 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
+arithmetic and the scroll — including a wheel event dispatched through the real
+gesture router, which is what pins the claim that scrolling moves the window
+rather than the whole album.
+
+## Notes
+
+- **HEIC needs the system HEVC Video Extensions**, the same dependency both
+  earlier versions had. Without them WIC has no codec and those files show a
+  placeholder for good — a failed decode is remembered rather than retried
+  sixty times a second.
+- **The embedded-thumbnail fast path is what makes phone photographs scroll.**
+  A HEIC or JPEG usually carries a small copy of itself; decoding that instead
+  of the full frame is the difference between a folder that scrolls and one
+  that stutters. `native/album_native_win.cc` tries it first and falls back to a
+  reduced-size decode.
+- **The folder picker has no owner window**, so it is not modal to the album.
+  Making it modal needs the host to hand out its `HWND`, which nothing else
+  wants yet.
+- **Windows only**, like the host it runs on. `native/album_native_stub.cc`
+  keeps the build working elsewhere; there is no portable stand-in for WIC
+  worth writing until there is a host to run it on.

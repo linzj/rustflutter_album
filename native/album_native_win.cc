@@ -1,0 +1,354 @@
+// The two things this album needs from Windows: a thumbnail decoder and a
+// folder picker.
+//
+// Ported from flutter_album's `windows/native/album_decoder.cpp`, which was
+// itself the WIC counterpart of WinUI3Album's ThumbnailLoader.DecodeAsync. The
+// decode pipeline is unchanged -- embedded thumbnail, reduced-size fallback,
+// EXIF orientation -- and two things about its shape are different:
+//
+//   * It is linked into the executable rather than loaded as a DLL. The Dart
+//     version needed a DLL because dart:ffi can only reach one; Rust calls a
+//     C function directly, so there is nothing to load, nothing to ship
+//     alongside the binary, and no `DynamicLibrary.open` per isolate.
+//
+//   * It hands back premultiplied RGBA instead of straight BGRA, because that
+//     is what rf_image_from_pixels takes. Asking WIC for the final layout costs
+//     nothing -- it is one GUID in the format converter it was already running
+//     -- whereas converting afterwards is a pass over every pixel of every
+//     thumbnail, on whichever thread could least afford it.
+//
+// HEIC/HEIF works when the system HEVC Video Extensions are installed, the same
+// dependency both earlier versions had.
+
+#include <windows.h>
+
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wincodec.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+// Maps an EXIF orientation value (1-8) to the WIC transform that makes the
+// image display upright. WIC rotations are clockwise; the transposed cases
+// (5/7) combine a flip with a rotate.
+WICBitmapTransformOptions ExifToTransform(unsigned short exif) {
+  switch (exif) {
+    case 2:
+      return WICBitmapTransformFlipHorizontal;
+    case 3:
+      return WICBitmapTransformRotate180;
+    case 4:
+      return WICBitmapTransformFlipVertical;
+    case 5:
+      return static_cast<WICBitmapTransformOptions>(
+          WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+    case 6:
+      return WICBitmapTransformRotate90;
+    case 7:
+      return static_cast<WICBitmapTransformOptions>(
+          WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+    case 8:
+      return WICBitmapTransformRotate270;
+    default:
+      return WICBitmapTransformRotate0;
+  }
+}
+
+// Reads the EXIF Orientation tag (0x0112), defaulting to 1 when unavailable.
+// Containers expose it under different metadata query paths, so the common ones
+// are all tried.
+unsigned short ReadOrientation(IWICBitmapFrameDecode* frame) {
+  IWICMetadataQueryReader* reader = nullptr;
+  if (FAILED(frame->GetMetadataQueryReader(&reader)) || reader == nullptr) {
+    return 1;
+  }
+
+  static const wchar_t* kPaths[] = {
+      L"/app1/ifd/{ushort=274}",  // JPEG
+      L"/ifd/{ushort=274}",       // TIFF / HEIF
+      L"/app1/{ushort=0}/{ushort=274}",
+  };
+
+  unsigned short orientation = 1;
+  for (const wchar_t* path : kPaths) {
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    if (SUCCEEDED(reader->GetMetadataByName(path, &value))) {
+      if (value.vt == VT_UI2) {
+        orientation = value.uiVal;
+      } else if (value.vt == VT_UI4) {
+        orientation = static_cast<unsigned short>(value.ulVal);
+      }
+    }
+    PropVariantClear(&value);
+    if (orientation >= 1 && orientation <= 8 && orientation != 1) {
+      break;
+    }
+  }
+
+  reader->Release();
+  return (orientation >= 1 && orientation <= 8) ? orientation : 1;
+}
+
+// COM initialised for the life of the call, and uninitialised only if this call
+// is what initialised it. Decode workers call in repeatedly, so the alternative
+// -- initialise once per thread and never let go -- would work too; this keeps
+// the function self-contained instead.
+class ScopedCom {
+ public:
+  explicit ScopedCom(DWORD model) {
+    const HRESULT hr = CoInitializeEx(nullptr, model);
+    owned_ = (hr == S_OK || hr == S_FALSE);
+  }
+  ~ScopedCom() {
+    if (owned_) {
+      CoUninitialize();
+    }
+  }
+  ScopedCom(const ScopedCom&) = delete;
+  ScopedCom& operator=(const ScopedCom&) = delete;
+
+ private:
+  bool owned_ = false;
+};
+
+}  // namespace
+
+extern "C" {
+
+// Decodes a thumbnail for `path`, scaled so its longest pre-orientation edge is
+// at most `target_width`.
+//
+// On success returns 0 and fills *out_pixels with a malloc'd 32bpp
+// premultiplied-RGBA buffer of (*out_w * *out_h * 4) bytes, tightly packed. The
+// caller releases it with album_free. Returns a non-zero HRESULT on failure.
+//
+// `path` is a NUL-terminated UTF-16 string. Spelled as uint16_t rather than
+// wchar_t so the signature is the same width everywhere and the Rust
+// declaration can be one line rather than two behind a cfg -- wchar_t is 16
+// bits here and 32 on the platforms album_native_stub.cc covers.
+int32_t album_decode_thumbnail(const uint16_t* path,
+                               int32_t target_width,
+                               uint8_t** out_pixels,
+                               int32_t* out_w,
+                               int32_t* out_h) {
+  if (!path || !out_pixels || !out_w || !out_h) {
+    return E_POINTER;
+  }
+  const wchar_t* wide_path = reinterpret_cast<const wchar_t*>(path);
+  *out_pixels = nullptr;
+  *out_w = 0;
+  *out_h = 0;
+
+  ScopedCom com(COINIT_MULTITHREADED);
+
+  IWICImagingFactory* factory = nullptr;
+  IWICBitmapDecoder* decoder = nullptr;
+  IWICBitmapFrameDecode* frame = nullptr;
+  IWICBitmapSource* source = nullptr;  // embedded thumbnail, or the full frame
+  IWICBitmapScaler* scaler = nullptr;
+  IWICBitmapFlipRotator* rotator = nullptr;
+  IWICFormatConverter* converter = nullptr;
+  uint8_t* buffer = nullptr;
+
+  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+
+  if (SUCCEEDED(hr)) {
+    hr = factory->CreateDecoderFromFilename(wide_path, nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnDemand,
+                                            &decoder);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = decoder->GetFrame(0, &frame);
+  }
+
+  unsigned short orientation = 1;
+  if (SUCCEEDED(hr)) {
+    orientation = ReadOrientation(frame);
+
+    // Fast path: the container's own embedded thumbnail (the HEIC thumbnail
+    // item, the JPEG EXIF thumb). This is the whole reason a folder of phone
+    // photographs scrolls at all.
+    IWICBitmapSource* thumb = nullptr;
+    if (SUCCEEDED(frame->GetThumbnail(&thumb)) && thumb != nullptr) {
+      source = thumb;  // takes ownership of the ref
+    } else {
+      frame->AddRef();
+      source = frame;  // fall back to the full frame
+    }
+  }
+
+  // The scaled size: longest edge clamped to target_width.
+  UINT sw = 0, sh = 0;
+  if (SUCCEEDED(hr)) {
+    hr = source->GetSize(&sw, &sh);
+  }
+  if (SUCCEEDED(hr) && (sw == 0 || sh == 0)) {
+    hr = E_FAIL;
+  }
+
+  IWICBitmapSource* pipeline = source;
+  if (SUCCEEDED(hr)) {
+    UINT tw = sw, th = sh;
+    const UINT longest = sw > sh ? sw : sh;
+    if (target_width > 0 && longest > static_cast<UINT>(target_width)) {
+      const double scale = static_cast<double>(target_width) / longest;
+      tw = static_cast<UINT>(sw * scale + 0.5);
+      th = static_cast<UINT>(sh * scale + 0.5);
+      if (tw < 1) {
+        tw = 1;
+      }
+      if (th < 1) {
+        th = 1;
+      }
+    }
+
+    if (tw != sw || th != sh) {
+      hr = factory->CreateBitmapScaler(&scaler);
+      if (SUCCEEDED(hr)) {
+        hr = scaler->Initialize(pipeline, tw, th,
+                                WICBitmapInterpolationModeFant);
+      }
+      if (SUCCEEDED(hr)) {
+        pipeline = scaler;
+      }
+    }
+  }
+
+  if (SUCCEEDED(hr) && orientation != 1) {
+    hr = factory->CreateBitmapFlipRotator(&rotator);
+    if (SUCCEEDED(hr)) {
+      hr = rotator->Initialize(pipeline, ExifToTransform(orientation));
+    }
+    if (SUCCEEDED(hr)) {
+      pipeline = rotator;
+    }
+  }
+
+  // Premultiplied RGBA: what the engine uploads without touching, so the
+  // conversion happens here inside a pass WIC was making anyway.
+  if (SUCCEEDED(hr)) {
+    hr = factory->CreateFormatConverter(&converter);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = converter->Initialize(pipeline, GUID_WICPixelFormat32bppPRGBA,
+                               WICBitmapDitherTypeNone, nullptr, 0.0,
+                               WICBitmapPaletteTypeCustom);
+  }
+
+  UINT fw = 0, fh = 0;
+  if (SUCCEEDED(hr)) {
+    hr = converter->GetSize(&fw, &fh);
+  }
+  if (SUCCEEDED(hr)) {
+    const UINT stride = fw * 4;
+    const UINT size = stride * fh;
+    buffer = static_cast<uint8_t*>(malloc(size));
+    if (!buffer) {
+      hr = E_OUTOFMEMORY;
+    } else {
+      hr = converter->CopyPixels(nullptr, stride, size, buffer);
+    }
+  }
+
+  if (SUCCEEDED(hr)) {
+    *out_pixels = buffer;
+    *out_w = static_cast<int32_t>(fw);
+    *out_h = static_cast<int32_t>(fh);
+    buffer = nullptr;  // ownership handed to the caller
+  }
+
+  if (buffer) {
+    free(buffer);
+  }
+  if (converter) {
+    converter->Release();
+  }
+  if (rotator) {
+    rotator->Release();
+  }
+  if (scaler) {
+    scaler->Release();
+  }
+  if (source) {
+    source->Release();
+  }
+  if (frame) {
+    frame->Release();
+  }
+  if (decoder) {
+    decoder->Release();
+  }
+  if (factory) {
+    factory->Release();
+  }
+
+  return static_cast<int32_t>(hr);
+}
+
+void album_free(uint8_t* pixels) {
+  if (pixels) {
+    free(pixels);
+  }
+}
+
+// Shows the system folder picker and writes the chosen path into `out` as
+// NUL-terminated UTF-8. Returns the byte length written, 0 if the user
+// cancelled, and -1 on error -- including a buffer too small for the path.
+//
+// Blocking and modal: it runs its own message loop and does not return until
+// the dialog closes. Rust calls it on a thread of its own for that reason, so
+// the UI thread keeps drawing frames while the dialog is up. That also settles
+// the apartment: the picker wants STA, and the threads the shell already owns
+// are not.
+int32_t album_pick_folder(char* out, int32_t capacity) {
+  if (out == nullptr || capacity <= 0) {
+    return -1;
+  }
+  out[0] = '\0';
+
+  ScopedCom com(COINIT_APARTMENTTHREADED);
+
+  IFileOpenDialog* dialog = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+  if (FAILED(hr)) {
+    return -1;
+  }
+
+  int32_t result = -1;
+  DWORD options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+  }
+
+  hr = dialog->Show(nullptr);
+  if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+    result = 0;
+  } else if (SUCCEEDED(hr)) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+      PWSTR wide = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &wide)) &&
+          wide != nullptr) {
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out,
+                                              capacity, nullptr, nullptr);
+        // WideCharToMultiByte counts the NUL it wrote; the caller wants the
+        // length without it.
+        result = bytes > 0 ? bytes - 1 : -1;
+        CoTaskMemFree(wide);
+      }
+      item->Release();
+    }
+  }
+
+  dialog->Release();
+  return result;
+}
+
+}  // extern "C"
