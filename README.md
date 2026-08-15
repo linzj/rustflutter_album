@@ -70,16 +70,20 @@ path dependency from an environment variable, so that one has to be edited.
 
 Clicking a thumbnail opens the photograph over the whole window: fitted and
 centred, wheel to zoom about the pointer, drag to pan, double-click to toggle
-between fitted and its own pixels, and Previous / Next / Close along the edges.
-The original's geometry, down to the zoom limits.
+between fitted and its own pixels, Escape to close, the arrow keys to step, and
+Previous / Next / Close along the edges. The original's geometry, down to the
+zoom limits.
 
-Two things are different, and both are the framework rather than the album:
+The three key bindings are the original's three, from its `OnViewerKeyDown`,
+and they arrive somewhere different. There the handler hangs off the overlay's
+`KeyDown` and is reached through focus; here there is no focus tree, so
+`AlbumApp::on_key` sees every key the window gets and the check on "is the
+viewer open" is what stands in for one. With the grid showing, all three are
+left to the system -- which matters for Escape in particular, because nothing
+here can stop the platform acting on a key as well.
 
-- **There are no keyboard shortcuts.** The original closes on Escape and steps
-  with the arrow keys. Nothing delivers a key event to Rust yet -- see the
-  repository's known limitations -- so the on-screen controls are all there is.
-  Escape currently closes the *window*, which is the host's own debugging
-  shortcut and will want revisiting once the viewer is more than a demo.
+One thing is different, and it is the framework rather than the album:
+
 - **There is no colour management.** WinUI3Album decodes to 16 bits, converts
   PQ or HLG into scRGB linear and presents through an FP16 swapchain, so an HDR
   photograph on an HDR display is HDR. The engine's image path is one format --
@@ -141,6 +145,7 @@ turned into something rather than nothing.
 | `file_picker` | `native::pick_folder` | `IFileOpenDialog` on a thread of its own, so the album keeps drawing behind it |
 | a `Tapped` handler per cell | `GridMetrics::index_at` | There are no cell widgets, so the tap lands on the grid and the layout arithmetic runs backwards |
 | `PointerWheelChanged` with a position | `ScrollEvent` | The framework's scroll callback carried only a delta; a zoom about the pointer needs where, so it now carries both |
+| `KeyDown` on the focused overlay | `Application::on_key` | No key reached Rust at all; added to the engine as a platform message on `flutter/keydata`, the way every Flutter embedder sends one |
 | `CanvasSwapChain` + `ColorManagementEffect` | — | Not portable. See [The viewer](#the-viewer) |
 
 ### The cancellation token that disappeared
@@ -177,11 +182,12 @@ src/
 └── native/        WIC decoding and the folder picker
 ```
 
-49 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
-arithmetic, the scroll and the viewer's transform — including a wheel and a tap
-dispatched through the real gesture router, which is what pins the two claims
-that are easy to assert and hard to keep true: that scrolling moves the window
-rather than the whole album, and that a click opens the photograph it landed on.
+54 `#[test]` functions cover the walk, the pipeline's bookkeeping, the grid's
+arithmetic, the scroll, the viewer's transform and the key bindings — including
+a wheel and a tap dispatched through the real gesture router, which is what pins
+the two claims that are easy to assert and hard to keep true: that scrolling
+moves the window rather than the whole album, and that a click opens the
+photograph it landed on.
 
 They run on one thread, and `.cargo/config.toml` says why: laying out a widget
 tree lays out text, the engine's text stack is single-threaded by design, and

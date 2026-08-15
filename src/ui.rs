@@ -121,6 +121,39 @@ impl WidgetApplication for AlbumApp {
         )
     }
 
+    /// Escape closes the viewer, the arrow keys step through it.
+    ///
+    /// The original's three bindings, from `OnViewerKeyDown`, and the same three
+    /// only. There they hang off the overlay's `KeyDown` and so are reached
+    /// through focus; here there is no focus tree, so this is the application
+    /// layer and the check on `is_open` is what stands in for one. That is the
+    /// honest version of the difference and not a workaround: with the grid
+    /// showing, these keys mean nothing and are left to the system.
+    ///
+    /// A repeat counts, so a held arrow key walks the folder.
+    fn on_key(&mut self, event: &KeyEvent, _keyboard: &Keyboard) -> bool {
+        if !event.is_down() || event.synthesized {
+            return false;
+        }
+        let mut album = self.model.borrow_mut();
+        if !album.viewer.is_open() {
+            return false;
+        }
+        match event.logical {
+            LogicalKey::ESCAPE => album.viewer.close(),
+            LogicalKey::ARROW_LEFT => album.step_viewer(-1),
+            LogicalKey::ARROW_RIGHT => album.step_viewer(1),
+            _ => return false,
+        }
+        drop(album);
+        // Nothing else marks the page dirty: the key arrived between frames and
+        // the tree is not being built, so the handle is the only way in.
+        if let Some(handle) = self.sink.borrow().as_ref() {
+            handle.set_state(|state| state.revision += 1);
+        }
+        true
+    }
+
     fn begin_frame(&mut self, context: &FrameContext) {
         // Drained before anything builds, so a build sees a settled model
         // rather than one moving underneath it.
@@ -905,5 +938,96 @@ mod tests {
                 "a scroll of {delta} moved an album that fits"
             );
         }
+    }
+
+    /// One key going down, as the shell delivers it.
+    fn key(logical: LogicalKey) -> KeyEvent {
+        KeyEvent {
+            change: KeyChange::Down,
+            physical: PhysicalKey(0),
+            logical,
+            character: None,
+            synthesized: false,
+            time_stamp_micros: 0,
+        }
+    }
+
+    #[test]
+    fn escape_closes_the_viewer() {
+        let model = album_of(20);
+        model.borrow_mut().open_viewer(7);
+        assert!(model.borrow().viewer.is_open());
+
+        let mut app = AlbumApp::new(Rc::clone(&model));
+        assert!(app.on_key(&key(LogicalKey::ESCAPE), &Keyboard::new()));
+        assert!(!model.borrow().viewer.is_open(), "escape did not close it");
+    }
+
+    #[test]
+    fn the_arrow_keys_step_through_the_folder() {
+        let model = album_of(20);
+        model.borrow_mut().open_viewer(7);
+        let mut app = AlbumApp::new(Rc::clone(&model));
+        let keyboard = Keyboard::new();
+
+        assert!(app.on_key(&key(LogicalKey::ARROW_RIGHT), &keyboard));
+        assert_eq!(model.borrow().viewer.index(), Some(8));
+
+        assert!(app.on_key(&key(LogicalKey::ARROW_LEFT), &keyboard));
+        assert!(app.on_key(&key(LogicalKey::ARROW_LEFT), &keyboard));
+        assert_eq!(model.borrow().viewer.index(), Some(6));
+    }
+
+    #[test]
+    fn the_grid_leaves_every_key_to_the_system() {
+        // With no viewer open these keys mean nothing here. Reporting them as
+        // handled would be a lie the moment anything acts on the answer -- and
+        // Escape in particular has to stay the system's, not ours.
+        let model = album_of(20);
+        let mut app = AlbumApp::new(Rc::clone(&model));
+        let keyboard = Keyboard::new();
+        for logical in
+            [LogicalKey::ESCAPE, LogicalKey::ARROW_LEFT, LogicalKey::ARROW_RIGHT]
+        {
+            assert!(!app.on_key(&key(logical), &keyboard));
+        }
+    }
+
+    #[test]
+    fn a_release_and_a_synthesized_press_are_left_alone() {
+        // Acting on the up as well as the down would step twice per keystroke;
+        // acting on a synthesized event would step because a *modifier* was
+        // being reconciled somewhere else entirely.
+        let model = album_of(20);
+        model.borrow_mut().open_viewer(7);
+        let mut app = AlbumApp::new(Rc::clone(&model));
+        let keyboard = Keyboard::new();
+
+        let mut release = key(LogicalKey::ARROW_RIGHT);
+        release.change = KeyChange::Up;
+        assert!(!app.on_key(&release, &keyboard));
+
+        let mut invented = key(LogicalKey::ARROW_RIGHT);
+        invented.synthesized = true;
+        assert!(!app.on_key(&invented, &keyboard));
+
+        assert_eq!(model.borrow().viewer.index(), Some(7), "the viewer moved");
+    }
+
+    #[test]
+    fn a_held_arrow_key_keeps_walking() {
+        // Auto-repeat arrives as Repeat rather than Down, and holding the key
+        // is how anybody actually flips through a folder.
+        let model = album_of(20);
+        model.borrow_mut().open_viewer(0);
+        let mut app = AlbumApp::new(Rc::clone(&model));
+        let keyboard = Keyboard::new();
+
+        let mut repeat = key(LogicalKey::ARROW_RIGHT);
+        repeat.change = KeyChange::Repeat;
+        for _ in 0..3 {
+            assert!(app.on_key(&repeat, &keyboard));
+        }
+        assert_eq!(model.borrow().viewer.index(), Some(3));
     }
 }
