@@ -291,9 +291,16 @@ impl StatefulComponent for HomePage {
             visible,
         );
 
-        many(vec![toolbar, grid], move |children| {
+        // Two hundred and forty photographs is a long way down with nothing to
+        // say how far. The bar is an overlay over the grid rather than a
+        // sibling in the column, so adding it moves nothing.
+        let bar = stateful(Scrollbar::new(scroll, viewport_height, metrics.content_height));
+
+        many(vec![toolbar, grid, bar], move |children| {
             let mut children = children.into_iter();
-            let (Some(toolbar), Some(grid)) = (children.next(), children.next()) else {
+            let (Some(toolbar), Some(grid), Some(bar)) =
+                (children.next(), children.next(), children.next())
+            else {
                 return Box::new(Empty);
             };
             Box::new(
@@ -302,7 +309,9 @@ impl StatefulComponent for HomePage {
                     .push(toolbar)
                     // The grid takes what the toolbar left, which is what makes
                     // `viewport_height` above the truth rather than a guess.
-                    .push_flex(Expanded::new(grid)),
+                    .push_flex(Expanded::new(
+                        rustflutter::render::RenderStack::new().push_boxed(grid).push_boxed(bar),
+                    )),
             )
         })
     }
