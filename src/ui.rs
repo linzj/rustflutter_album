@@ -203,6 +203,17 @@ impl StatefulComponent for HomePage {
     /// something happened -- a photograph finished decoding, a folder was
     /// picked -- and the frame that shows it is asked for by whatever did it.
     fn advance(&self, state: &mut HomeState, frame_time_micros: i64) -> bool {
+        // Told rather than measured: the grid is drawn by arithmetic rather
+        // than laid out as widgets, so nothing hands the extent back the way
+        // a ListView would. A fling has to be clamped against the same number
+        // the drag is. The viewport comes with it because the scroll reports
+        // both together -- the scrollbar works out how long the content is
+        // from the pair. Set here rather than in build because correcting a
+        // jump past the end takes the scroll mutably, and advance runs first.
+        let viewport_height = (self.size.height - TOOLBAR_HEIGHT).max(0.0);
+        let count = self.model.borrow().photos.len();
+        let metrics = GridMetrics::new(self.size.width, count);
+        state.scroll.set_extent(metrics.max_scroll(viewport_height), viewport_height);
         state.scroll.advance(frame_time_micros)
     }
 
@@ -226,11 +237,6 @@ impl StatefulComponent for HomePage {
             let count = album.photos.len();
 
             let metrics = GridMetrics::new(self.size.width, count);
-            // Told rather than measured: the grid is drawn by arithmetic
-            // rather than laid out as widgets, so nothing hands the extent
-            // back the way a ListView would. A fling has to be clamped against
-            // the same number the drag is.
-            state.scroll.set_extent(metrics.max_scroll(viewport_height));
             let scroll = state.scroll.offset.clamp(0.0, metrics.max_scroll(viewport_height));
             let rows = metrics.visible_rows(scroll, viewport_height);
             let visible = metrics.indices(rows.clone(), count);
@@ -284,25 +290,34 @@ impl StatefulComponent for HomePage {
             Rc::clone(&self.model),
             context.frame_time_micros(),
         );
-        let grid = grid_area(
-            metrics,
-            scroll,
-            count,
-            handle,
-            Rc::clone(&self.model),
-            visible,
-        );
-
         // Two hundred and forty photographs is a long way down with nothing to
-        // say how far. The bar is an overlay over the grid rather than a
-        // sibling in the column, so adding it moves nothing.
-        let bar = stateful(Scrollbar::new(scroll, viewport_height, metrics.content_height));
+        // say how far. The bar wraps the grid rather than sitting beside it in
+        // a stack, which is the original's arrangement too: a scrollbar is an
+        // ancestor of the list, never something the list makes room for. It is
+        // told nothing -- where the scroll is, how big the viewport, how long
+        // the content, all of it arrives by the notifications the scroll
+        // sends -- but the scroll only dispatches through a sink it was given
+        // during a build, and that binding has to sit *inside* the bar or the
+        // announcements bubble past its listener without crossing it. That
+        // wiring is [`GridWithSink`], the bar's child.
+        let scrolling = state.scroll.clone();
+        let grid_model = Rc::clone(&self.model);
+        let grid_handle = handle;
+        let scrollable = stateful(Scrollbar::new(move || {
+            component(GridWithSink {
+                scroll: scrolling.clone(),
+                metrics,
+                offset: scroll,
+                count,
+                handle: grid_handle.clone(),
+                model: Rc::clone(&grid_model),
+                visible: visible.clone(),
+            })
+        }));
 
-        many(vec![toolbar, grid, bar], move |children| {
+        many(vec![toolbar, scrollable], move |children| {
             let mut children = children.into_iter();
-            let (Some(toolbar), Some(grid), Some(bar)) =
-                (children.next(), children.next(), children.next())
-            else {
+            let (Some(toolbar), Some(grid)) = (children.next(), children.next()) else {
                 return boxed(Empty);
             };
             boxed(
@@ -311,9 +326,7 @@ impl StatefulComponent for HomePage {
                     .push(toolbar)
                     // The grid takes what the toolbar left, which is what makes
                     // `viewport_height` above the truth rather than a guess.
-                    .push_flex(Expanded::new(
-                        rustflutter::render::RenderStack::new().push_boxed(grid).push_boxed(bar),
-                    )),
+                    .push_flex(Expanded::new(grid)),
             )
         })
     }
@@ -389,6 +402,37 @@ fn toolbar(
                 .with_child(row),
         )
     })
+}
+
+/// The grid plus the one line of wiring the [`Scrollbar`] around it needs.
+///
+/// The scroll announces where it is by notification, but only through a sink
+/// it was handed during a build -- and the bar hears those by being an
+/// ancestor of the announcing element, which is why this lives *under* the bar
+/// rather than beside it. Every rebuild rebinds the sink and re-says where the
+/// grid is scrolled to, so nothing here can go stale.
+struct GridWithSink {
+    scroll: Scroll,
+    metrics: GridMetrics,
+    offset: f32,
+    count: usize,
+    handle: StateHandle<HomeState>,
+    model: Rc<RefCell<Album>>,
+    visible: std::ops::Range<usize>,
+}
+
+impl Component for GridWithSink {
+    fn build(&self, context: &mut rustflutter::framework::BuildContext) -> AnyWidget {
+        self.scroll.set_notification_sink(context.notification_sink());
+        grid_area(
+            self.metrics,
+            self.offset,
+            self.count,
+            self.handle.clone(),
+            Rc::clone(&self.model),
+            self.visible.clone(),
+        )
+    }
 }
 
 /// The scrollable grid.
