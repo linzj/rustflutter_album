@@ -54,6 +54,8 @@ fn main() {
         "version", "wininet", "winmm", "winspool", "gdi32", "user32",
         "FontSub", "Usp10", "OpenGL32", "dwmapi", "synchronization",
         "setupapi", "dxgi", "dxguid", "windowscodecs", "imm32",
+        // What a screen reader reads the window through.
+        "uiautomationcore",
     ] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
