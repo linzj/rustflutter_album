@@ -30,7 +30,9 @@ use rustflutter::prelude::*;
 use rustflutter::render::{
     CrossAxisAlignment, EdgeInsets, RenderClipRect, RenderFlex, RenderStack, Size, StackPosition,
 };
-use rustflutter::widgets::{BoxedWidget, Container, Empty, Expanded, Pointer, SizedBox, Text};
+use rustflutter::widgets::{
+    BoxedWidget, Container, Empty, Expanded, Pointer, SizedBox, Text, boxed,
+};
 
 use crate::album::Album;
 use crate::grid::{self, GridMetrics};
@@ -301,9 +303,9 @@ impl StatefulComponent for HomePage {
             let (Some(toolbar), Some(grid), Some(bar)) =
                 (children.next(), children.next(), children.next())
             else {
-                return Box::new(Empty);
+                return boxed(Empty);
             };
-            Box::new(
+            boxed(
                 RenderFlex::column()
                     .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
                     .push(toolbar)
@@ -362,7 +364,7 @@ fn toolbar(
     many(vec![component(button), spinner], move |children| {
         let mut children = children.into_iter();
         let (Some(button), Some(spinner)) = (children.next(), children.next()) else {
-            return Box::new(Empty);
+            return boxed(Empty);
         };
         let row = RenderFlex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -379,7 +381,7 @@ fn toolbar(
             ))
             .push(spinner);
 
-        Box::new(
+        boxed(
             Container::new()
                 .with_color(theme.surface)
                 .with_height(TOOLBAR_HEIGHT)
@@ -545,7 +547,7 @@ fn viewer_overlay(
         let (Some(picture), Some(close), Some(previous), Some(next)) =
             (children.next(), children.next(), children.next(), children.next())
         else {
-            return Box::new(Empty);
+            return boxed(Empty);
         };
 
         let controls_top = ((view.height - CONTROL_HEIGHT) / 2.0).max(0.0);
@@ -589,7 +591,7 @@ fn viewer_overlay(
             )
             .push_positioned(next, at(right_edge, controls_top, CONTROL_WIDTH, CONTROL_HEIGHT));
 
-        Box::new(RenderClipRect::new(stack))
+        boxed(RenderClipRect::new(stack))
     })
 }
 
@@ -721,7 +723,7 @@ pub fn mount(model: Rc<RefCell<Album>>, size: Size) -> (ElementTree, BoxedWidget
         stateful(HomePage { size, model, sink: Rc::new(RefCell::new(None)) }),
     );
     tree.rebuild(app);
-    let root = tree.build_render_tree().unwrap_or_else(|| Box::new(Empty));
+    let root = tree.build_render_tree().unwrap_or_else(|| boxed(Empty));
     (tree, root)
 }
 
@@ -799,8 +801,8 @@ mod tests {
         at: Offset,
         size: Size,
     ) -> BoxedWidget {
-        router.dispatch(root.as_ref(), &press(at, PointerChange::Down));
-        router.dispatch(root.as_ref(), &press(at, PointerChange::Up));
+        router.dispatch(root, &press(at, PointerChange::Down));
+        router.dispatch(root, &press(at, PointerChange::Up));
         tree.rebuild_dirty();
         let mut rebuilt = tree.build_render_tree().expect("the tree has a root");
         rebuilt.layout(BoxConstraints::tight(size.width, size.height));
@@ -870,7 +872,7 @@ mod tests {
         let mut router = GestureRouter::new();
         // Over the middle of the grid, which is below the toolbar.
         let at = Offset::new(size.width / 2.0, TOOLBAR_HEIGHT + 200.0);
-        router.dispatch(root.as_ref(), &wheel(at, 2_000.0));
+        router.dispatch(&root, &wheel(at, 2_000.0));
 
         // The handler called set_state, so the page is dirty; rebuilding is
         // what re-runs the arithmetic and asks for a new window.
@@ -946,12 +948,12 @@ mod tests {
         let centre = Offset::new(size.width / 2.0, size.height / 2.0);
         let mut now = 1_000_000;
         router.dispatch(
-            root.as_ref(),
+            &root,
             &finger(1, Offset::new(centre.dx - 50.0, centre.dy), PointerChange::Down, now),
         );
         now += 16_667;
         router.dispatch(
-            root.as_ref(),
+            &root,
             &finger(2, Offset::new(centre.dx + 50.0, centre.dy), PointerChange::Down, now),
         );
         // Both fingers out to twice the separation, four frames apiece.
@@ -959,12 +961,12 @@ mod tests {
             let spread = 50.0 + 50.0 * step as f32 / 4.0;
             now += 16_667;
             router.dispatch(
-                root.as_ref(),
+                &root,
                 &finger(1, Offset::new(centre.dx - spread, centre.dy), PointerChange::Move, now),
             );
             now += 16_667;
             router.dispatch(
-                root.as_ref(),
+                &root,
                 &finger(2, Offset::new(centre.dx + spread, centre.dy), PointerChange::Move, now),
             );
         }
@@ -999,7 +1001,7 @@ mod tests {
         let mut y = TOOLBAR_HEIGHT + 500.0;
         let mut now = 1_000_000;
         let down = touch(Offset::new(x, y), PointerChange::Down, Offset::ZERO, now);
-        router.dispatch(root.as_ref(), &down);
+        router.dispatch(&root, &down);
         // Eight 60Hz frames, 40 logical pixels each: 2400 pixels a second, a
         // brisk but ordinary flick.
         for _ in 0..8 {
@@ -1007,11 +1009,11 @@ mod tests {
             y -= 40.0;
             let step = Offset::new(0.0, -40.0);
             let moved = touch(Offset::new(x, y), PointerChange::Move, step, now);
-            router.dispatch(root.as_ref(), &moved);
+            router.dispatch(&root, &moved);
         }
         now += 16_667;
         let up = touch(Offset::new(x, y), PointerChange::Up, Offset::ZERO, now);
-        router.dispatch(root.as_ref(), &up);
+        router.dispatch(&root, &up);
 
         // What the finger itself moved.
         tree.rebuild_dirty();
@@ -1147,7 +1149,7 @@ mod tests {
         // direction. Without the clamp the grid would scroll off the screen and
         // leave an empty window behind.
         for delta in [-5_000.0, 5_000.0] {
-            router.dispatch(root.as_ref(), &wheel(at, delta));
+            router.dispatch(&root, &wheel(at, delta));
             tree.rebuild_dirty();
             let mut rebuilt = tree.build_render_tree().expect("the tree has a root");
             rebuilt.layout(BoxConstraints::tight(size.width, size.height));

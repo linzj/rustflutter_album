@@ -42,6 +42,8 @@ use rustflutter::render::{
     StackPosition,
 };
 
+use rustflutter::widgets::boxed;
+
 use crate::thumbnails::Thumbnails;
 
 /// The widest a cell is allowed to be before another column is added.
@@ -202,12 +204,12 @@ pub fn build(
             // portrait and landscape photographs read as a grid. The clip is
             // what keeps the cropped edges inside the cell.
             Some(image) => {
-                Box::new(RenderClipRect::new(RenderImage::new(image).with_fit(BoxFit::Cover)))
+                boxed(RenderClipRect::new(RenderImage::new(image).with_fit(BoxFit::Cover)))
             }
             // The same flat card the original showed while decoding. Drawing
             // something rather than nothing is what keeps the grid's shape
             // visible while you scroll ahead of the decoders.
-            None => Box::new(RenderDecoratedBox::new().with_color(placeholder)),
+            None => boxed(RenderDecoratedBox::new().with_color(placeholder)),
         };
 
         stack = stack.push_positioned(
