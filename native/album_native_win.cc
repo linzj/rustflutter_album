@@ -276,7 +276,22 @@ int32_t DecodeImage(const uint16_t* path,
   if (SUCCEEDED(hr)) {
     const UINT stride = fw * 4;
     const UINT size = stride * fh;
-    buffer = static_cast<uint8_t*>(malloc(size));
+    // Large, short-lived, and given back to Windows rather than to a heap.
+    //
+    // A full-size decode is tens of megabytes. `malloc` cuts those out of a
+    // heap segment and `free` returns them to the heap, not to the system: the
+    // segment stays committed, empty and zero, for the life of the process. A
+    // reader who opens a dozen photographs leaves a dozen such segments behind
+    // -- some hundreds of megabytes of private bytes that never appear in the
+    // working set, because nothing in them is ever touched again. That is most
+    // of the gap between what this application is holding and what Task
+    // Manager says it has.
+    //
+    // VirtualAlloc has no free list to leave them on. The pages are committed
+    // here and released in `album_free`, so the commit charge follows what is
+    // actually being held.
+    buffer = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!buffer) {
       hr = E_OUTOFMEMORY;
     } else {
@@ -292,7 +307,7 @@ int32_t DecodeImage(const uint16_t* path,
   }
 
   if (buffer) {
-    free(buffer);
+    VirtualFree(buffer, 0, MEM_RELEASE);
   }
   if (converter) {
     converter->Release();
@@ -329,7 +344,7 @@ extern "C" {
 // Decodes a grid thumbnail for `path`, scaled so its longest pre-orientation
 // edge is at most `target_width`.
 //
-// On success returns 0 and fills *out_pixels with a malloc'd 32bpp
+// On success returns 0 and fills *out_pixels with a VirtualAlloc'd 32bpp
 // premultiplied-RGBA buffer of (*out_w * *out_h * 4) bytes, tightly packed. The
 // caller releases it with album_free. Returns a non-zero HRESULT on failure.
 //
@@ -364,7 +379,7 @@ int32_t album_decode_full(const uint16_t* path,
 
 void album_free(uint8_t* pixels) {
   if (pixels) {
-    free(pixels);
+    VirtualFree(pixels, 0, MEM_RELEASE);
   }
 }
 
