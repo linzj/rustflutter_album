@@ -1185,14 +1185,6 @@ impl MapModel {
 
         while let Ok((key, bytes)) = self.tile_rx.try_recv() {
             self.inflight.remove(&key);
-            map_dbg!(
-                "tile {:?}: {}",
-                key,
-                bytes
-                    .as_ref()
-                    .map(|b| b.len())
-                    .map_or(String::from("FAIL"), |n| n.to_string())
-            );
             match bytes.and_then(|b| Image::decode(&b)) {
                 Some(image) => {
                     if self.tiles.len() >= MAX_CACHED_TILES {
@@ -1285,7 +1277,6 @@ impl MapModel {
         if let Some(tx) = &self.tile_req {
             if tx.send(key).is_ok() {
                 self.inflight.insert(key);
-                map_dbg!("tile req {:?} inflight={}", key, self.inflight.len());
             }
         }
         None
@@ -1311,11 +1302,6 @@ impl MapModel {
                         match key {
                             Ok(key) => {
                                 let bytes = fetch_tile(key);
-                                map_dbg!(
-                                    "tile got {:?} ok={}",
-                                    key,
-                                    bytes.as_ref().map_or(0, |b| b.len())
-                                );
                                 if results.send((key, bytes)).is_err() {
                                     return;
                                 }
