@@ -906,7 +906,50 @@ impl TileKey {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The tile disk cache.
+//
+// Bytes are kept as they came off the wire, one file per tile, beside the
+// executable. A tile never changes, so there is no expiry and no eviction:
+// a heavily browsed trip is a few megabytes. Network answers land here on
+// the way in; the next opening of the same view reads from disk, which is
+// what makes the map work offline and costs the server nothing.
+// ---------------------------------------------------------------------------
+
+fn tile_cache_dir() -> Option<&'static PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::current_exe().ok()?.parent()?.join("tile_cache");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_ref()
+}
+
+fn tile_cache_file(dir: &Path, key: TileKey) -> PathBuf {
+    dir.join(format!("z{}_x{}_y{}", key.z, key.x, key.y))
+}
+
+fn tile_cache_read(key: TileKey) -> Option<Vec<u8>> {
+    let path = tile_cache_file(tile_cache_dir()?, key);
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+fn tile_cache_write(key: TileKey, bytes: &[u8]) {
+    let Some(dir) = tile_cache_dir() else { return };
+    let path = tile_cache_file(dir, key);
+    // A torn write would read back as a corrupt tile: sibling, then rename.
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 fn fetch_tile(key: TileKey) -> Option<Vec<u8>> {
+    if let Some(bytes) = tile_cache_read(key) {
+        return Some(bytes);
+    }
     let resp = ureq::get(&key.url())
         .set("User-Agent", "rustflutter_album/0.1")
         .timeout(Duration::from_secs(15))
@@ -914,7 +957,11 @@ fn fetch_tile(key: TileKey) -> Option<Vec<u8>> {
         .ok()?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).ok()?;
-    if bytes.is_empty() { None } else { Some(bytes) }
+    if bytes.is_empty() {
+        return None;
+    }
+    tile_cache_write(key, &bytes);
+    Some(bytes)
 }
 
 /// The most tile downloads in the air at once. Beyond this the map is being
