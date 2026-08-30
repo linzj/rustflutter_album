@@ -52,6 +52,20 @@ const STRIP_INSET: f32 = 12.0;
 const CONTROL_HEIGHT: f32 = 40.0;
 const CONTROL_INSET: f32 = 12.0;
 
+/// The summary card in the top-left corner: what the trip came to. Its size
+/// is arithmetic on the number of lines the model gives, so the painter (which
+/// draws the card) and the layout (which places the text on it) agree without
+/// either measuring text.
+const SUMMARY_WIDTH: f32 = 276.0;
+const SUMMARY_LINE: f32 = 20.0;
+const SUMMARY_PAD: f32 = 9.0;
+const SUMMARY_TEXT: f32 = 13.0;
+
+/// The card's height for `lines` lines of summary.
+fn summary_height(lines: usize) -> f32 {
+    lines as f32 * SUMMARY_LINE + SUMMARY_PAD * 2.0
+}
+
 // The palette. The map's own, rather than the theme's, because it is read on
 // top of tiles -- which are pale -- rather than on the window's dark chrome.
 const BACKGROUND: Color = Color::rgb(0x14, 0x14, 0x14);
@@ -230,6 +244,27 @@ impl CustomPainter for MapPainter {
             }
         }
 
+        // -- The summary card ---------------------------------------------------
+        // The trip's accounting, top-left: how many photographs are on the
+        // map, how many places, how many days and how far. The text itself is
+        // laid out as widgets over this -- here is only the card it reads on,
+        // because tiles are pale and white text on them is not text.
+        let summary_lines = map.summary().len();
+        if summary_lines > 0 {
+            let mut card = RenderPath::new();
+            card.add_rounded_rect(
+                Rect::xywh(
+                    CONTROL_INSET,
+                    CONTROL_INSET,
+                    SUMMARY_WIDTH,
+                    summary_height(summary_lines),
+                ),
+                10.0,
+                10.0,
+            );
+            canvas.draw_path(&card, &Paint::new(Color::argb(0xC8, 0x12, 0x12, 0x12)));
+        }
+
         // -- The playback marker ----------------------------------------------
         // Last, always -- the one thing the user asked never to be covered:
         // tiles, track, stops, timeline and the photo strip all pass under
@@ -296,7 +331,7 @@ pub fn map_page(
     handle: StateHandle<HomeState>,
     model: Rc<RefCell<Album>>,
 ) -> AnyWidget {
-    let (status, playing, speed, clock, has_track, strip_title) = {
+    let (status, playing, speed, clock, has_track, strip_title, summary) = {
         let album = model.borrow();
         // The strip and its title belong to a settled journey; while the
         // planner is still asking the server there is nothing to show yet.
@@ -315,6 +350,7 @@ pub fn map_page(
             album.map.playhead_display(),
             album.map.route_ready(),
             strip_title,
+            album.map.summary(),
         )
     };
 
@@ -376,6 +412,32 @@ pub fn map_page(
                 .with_max_lines(2);
             let text = if centered { text.centered() } else { text };
             stack = stack.push_positioned(Box::new(text), at(CONTROL_INSET, top, width, 44.0));
+        }
+
+        // The summary card's lines, over the card the painter drew.
+        for (i, line) in summary.iter().enumerate() {
+            stack = stack.push_positioned(
+                Box::new(
+                    Text::new(line.clone())
+                        .with_size(if i == 0 {
+                            SUMMARY_TEXT + 1.0
+                        } else {
+                            SUMMARY_TEXT
+                        })
+                        .with_color(if i + 1 == summary.len() && summary.len() > 3 {
+                            Color::rgb(0xB0, 0xB0, 0xB0)
+                        } else {
+                            Color::rgb(0xEC, 0xEC, 0xEC)
+                        })
+                        .with_max_lines(1),
+                ),
+                at(
+                    CONTROL_INSET + SUMMARY_PAD,
+                    CONTROL_INSET + SUMMARY_PAD + i as f32 * SUMMARY_LINE,
+                    SUMMARY_WIDTH - SUMMARY_PAD * 2.0,
+                    SUMMARY_LINE,
+                ),
+            );
         }
 
         // The strip's header line, over the shaded band the painter drew.

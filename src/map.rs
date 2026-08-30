@@ -268,7 +268,11 @@ struct GpsRow {
 /// did not cross an ocean and come back. Repeat until stable, because one
 /// glitch can hide another; then check the two ends against the median, where
 /// there is no sandwich to make.
-fn filter_outliers(rows: &[GpsRow], jump_km: f64) -> (Vec<GpsRow>, usize) {
+///
+/// The dropped fixes come back with the kept ones rather than being thrown
+/// away: the photograph is real even when its coordinates are not, and it
+/// belongs on the map at the time it was taken. See `scan_photos`.
+fn filter_outliers(rows: &[GpsRow], jump_km: f64) -> (Vec<GpsRow>, Vec<GpsRow>) {
     let j = jump_km * 1000.0;
     let mut trusted = vec![true; rows.len()];
     let mut changed = true;
@@ -304,13 +308,15 @@ fn filter_outliers(rows: &[GpsRow], jump_km: f64) -> (Vec<GpsRow>, usize) {
             }
         }
     }
-    let dropped = trusted.iter().filter(|&&ok| !ok).count();
-    let kept = rows
-        .iter()
-        .zip(&trusted)
-        .filter(|(_, ok)| **ok)
-        .map(|(r, _)| r.clone())
-        .collect();
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for (row, ok) in rows.iter().zip(&trusted) {
+        if *ok {
+            kept.push(row.clone());
+        } else {
+            dropped.push(row.clone());
+        }
+    }
     (kept, dropped)
 }
 
@@ -431,6 +437,12 @@ struct ScanOutcome {
     n_drift: usize,
     n_orphan: usize,
     n_photos: usize,
+    /// How many of `n_photos` reached a stop. Every photograph with a time
+    /// does; the ones with neither a time nor a date in their name cannot be
+    /// placed on a journey and are counted here so the map can say so.
+    n_placed: usize,
+    /// How many calendar days the placed photographs span.
+    n_days: usize,
 }
 
 /// Two photographs within this distance and time of each other are the same
@@ -462,22 +474,53 @@ fn scan_photos(photos: &[PathBuf]) -> ScanOutcome {
         }
     }
     rows.sort_by_key(|r| r.t);
-    orphans.sort_by_key(|o| o.0);
 
+    let (rows, drifted) = filter_outliers(&rows, JUMP_KM);
     let n_gps = rows.len();
-    let (rows, n_drift) = filter_outliers(&rows, JUMP_KM);
+    let n_drift = drifted.len();
+    // A drifted fix loses its coordinates, not its place in the trip: the
+    // photograph joins the ones that never had a fix and is placed by the
+    // time it was taken. Dropping it outright would take a picture off the
+    // map for the sake of a receiver's bad minute.
+    orphans.extend(drifted.into_iter().map(|r| (r.t, r.file)));
+    orphans.sort_by_key(|o| o.0);
+    let n_orphan = orphans.len();
+    let n_days = count_days(rows.iter().map(|r| r.t));
 
-    // Cluster consecutive fixes into stops, keeping a running centroid.
+    let (stops, stops_wgs) = cluster_stops(&rows, orphans);
+    let n_placed: usize = stops.iter().map(|s| s.photos.len()).sum();
+
+    ScanOutcome {
+        stops,
+        stops_wgs,
+        n_gps,
+        n_drift,
+        n_orphan,
+        n_photos: photos.len(),
+        n_placed,
+        n_days,
+    }
+}
+
+/// Groups the fixes into the places the trip stopped, and hands every
+/// photograph without a fix to the stop it was taken during.
+///
+/// Two photographs are the same stop when they are within [`STOP_DIST_M`] of
+/// the stop's running centroid *and* within [`STOP_GAP_SECS`] of the last one
+/// taken there -- near in place and near in time, both, which is why a hotel
+/// visited on the way out and again on the way back is two stops rather than
+/// one long one.
+fn cluster_stops(rows: &[GpsRow], orphans: Vec<(Dt, PathBuf)>) -> (Vec<MapStop>, Vec<(f64, f64)>) {
     struct RawStop {
         lat: f64,
         lng: f64,
         start: Dt,
         end: Dt,
         n: usize,
-        photos: Vec<(Dt, PathBuf, bool)>,
+        photos: Vec<(Dt, PathBuf)>,
     }
     let mut raw: Vec<RawStop> = Vec::new();
-    for r in &rows {
+    for r in rows {
         if let Some(s) = raw.last_mut() {
             let close = hav(r.lat, r.lng, s.lat, s.lng) < STOP_DIST_M;
             let soon = r.t.ts_ms() - s.end.ts_ms() < STOP_GAP_SECS * 1000;
@@ -486,7 +529,7 @@ fn scan_photos(photos: &[PathBuf]) -> ScanOutcome {
                 s.lng = (s.lng * s.n as f64 + r.lng) / (s.n + 1) as f64;
                 s.n += 1;
                 s.end = r.t;
-                s.photos.push((r.t, r.file.clone(), false));
+                s.photos.push((r.t, r.file.clone()));
                 continue;
             }
         }
@@ -496,21 +539,19 @@ fn scan_photos(photos: &[PathBuf]) -> ScanOutcome {
             start: r.t,
             end: r.t,
             n: 1,
-            photos: vec![(r.t, r.file.clone(), false)],
+            photos: vec![(r.t, r.file.clone())],
         });
     }
 
     // Photographs with a time but no fix join the stop they were taken in, or
-    // the nearest one. They are why the map shows every photograph rather
-    // than only the ones the phone happened to geotag.
-    let n_orphan = orphans.len();
+    // the nearest one in time. They are why the map shows every photograph
+    // rather than only the ones the phone happened to geotag.
     for (t, f) in orphans {
         if raw.is_empty() {
             break;
         }
         let idx = (0..raw.len())
-            .filter(|&i| raw[i].start <= t && t <= raw[i].end)
-            .next()
+            .find(|&i| raw[i].start <= t && t <= raw[i].end)
             .unwrap_or_else(|| {
                 (0..raw.len())
                     .min_by_key(|&i| {
@@ -520,7 +561,7 @@ fn scan_photos(photos: &[PathBuf]) -> ScanOutcome {
                     })
                     .unwrap()
             });
-        raw[idx].photos.push((t, f, true));
+        raw[idx].photos.push((t, f));
     }
 
     let mut stops = Vec::with_capacity(raw.len());
@@ -534,19 +575,20 @@ fn scan_photos(photos: &[PathBuf]) -> ScanOutcome {
             y,
             start_ms: s.start.ts_ms(),
             end_ms: s.end.ts_ms(),
-            photos: s.photos.into_iter().map(|(_, f, _)| f).collect(),
+            photos: s.photos.into_iter().map(|(_, f)| f).collect(),
         });
         stops_wgs.push((s.lat, s.lng));
     }
+    (stops, stops_wgs)
+}
 
-    ScanOutcome {
-        stops,
-        stops_wgs,
-        n_gps,
-        n_drift,
-        n_orphan,
-        n_photos: photos.len(),
-    }
+/// How many calendar days the trip covers: the days the photographs were
+/// taken on, counted once each.
+fn count_days(times: impl Iterator<Item = Dt>) -> usize {
+    let mut days: Vec<(i64, u32, u32)> = times.map(|t| (t.y, t.mo, t.d)).collect();
+    days.sort_unstable();
+    days.dedup();
+    days.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -557,10 +599,13 @@ fn scan_photos(photos: &[PathBuf]) -> ScanOutcome {
 /// and can land out of order; the model buffers them and appends in order, so
 /// the line on the map still grows from the start of the trip forward.
 enum RouteMsg {
-    /// A leg's worth of track points, in time order within the leg.
+    /// A leg's worth of track points, in time order within the leg, and how
+    /// long the leg is on the ground -- the road when the server answered,
+    /// the straight line when it did not.
     Leg {
         index: usize,
         points: Vec<TrackPoint>,
+        metres: f64,
     },
     /// `done` of `total` legs planned.
     Progress { done: usize, total: usize },
@@ -605,6 +650,55 @@ fn osrm_route(a: (f64, f64), b: (f64, f64)) -> Option<Vec<(f64, f64)>> {
 /// Legs are independent questions to the same server, so they are asked in
 /// parallel: four workers, the same count as the tile fetchers.
 const ROUTE_WORKERS: usize = 4;
+
+/// The shortest leg worth asking the server about. Below it the two stops are
+/// the same street corner, and a straight line is the honest answer -- the
+/// value the standalone tool settled on.
+const ROUTE_MIN_M: f64 = 800.0;
+
+/// When a road answer is a detour rather than a route. OSRM will return a
+/// hundred kilometres between two points a mile apart when the road that
+/// actually joins them is not in OpenStreetMap -- villages on opposite banks
+/// of a river are the usual case. Neither the line on the map nor the trip's
+/// total should believe such an answer, so it is thrown back for the straight
+/// line between the two stops.
+///
+/// An answer is only questioned when it is out of proportion to the ground it
+/// covers: under [`ROUTE_SUSPECT_RATIO`] times the crow-flies distance it is
+/// a road, and that is the end of it. Roads wander; that is what roads do.
+///
+/// Past that, the evidence is the clock. Every leg is bounded by the
+/// photograph that ended one stop and the one that began the next, so a road
+/// answer implies a speed, and 113 km between two photographs two minutes
+/// apart was not driven. The clock is what a ratio test cannot replace -- a
+/// hairpin climb honestly runs ten times its crow-flies distance -- so the
+/// ratio only backs it up, for the legs whose two ends carry no usable gap.
+const ROUTE_SUSPECT_RATIO: f64 = 4.0;
+const ROUTE_MAX_SPEED_MPS: f64 = 150_000.0 / 3600.0;
+const ROUTE_MAX_RATIO: f64 = 20.0;
+const ROUTE_MAX_EXCESS_M: f64 = 10_000.0;
+
+fn road_is_plausible(direct_m: f64, road_m: f64, seconds: f64) -> bool {
+    if road_m <= direct_m * ROUTE_SUSPECT_RATIO {
+        return true;
+    }
+    if seconds > 0.0 && road_m / seconds > ROUTE_MAX_SPEED_MPS {
+        return false;
+    }
+    road_m <= direct_m * ROUTE_MAX_RATIO || road_m - direct_m <= ROUTE_MAX_EXCESS_M
+}
+
+/// How long a line of (lat, lng) is on the ground, in metres. This is what
+/// the trip's total distance is made of: the road geometry summed leg by leg
+/// where a road was found, the straight line between the two stops where it
+/// was not. Summing the geometry rather than trusting the server's own
+/// `distance` field keeps the number consistent with the cached legs, which
+/// keep geometry and nothing else.
+fn polyline_metres(line: &[(f64, f64)]) -> f64 {
+    line.windows(2)
+        .map(|w| hav(w[0].0, w[0].1, w[1].0, w[1].1))
+        .sum()
+}
 
 /// One leg of the journey as timed track points. Times along the leg are
 /// spread linearly between leaving one stop and arriving at the next; at the
@@ -748,8 +842,32 @@ fn send_leg(
     tx: &mpsc::Sender<RouteMsg>,
 ) -> bool {
     use std::sync::atomic::Ordering;
+    let (a, b) = (stops_wgs[i], stops_wgs[i + 1]);
+    let direct = hav(a.0, a.1, b.0, b.1);
+    let road = polyline_metres(line);
+    let seconds = (times[i + 1].0 - times[i].1).max(0) as f64 / 1000.0;
+    let straight = [a, b];
+    let line = if road_is_plausible(direct, road, seconds) {
+        line
+    } else {
+        map_dbg!(
+            "leg {i}: {:.1} km of road for {:.1} km in {:.0} min -- straight line instead",
+            road / 1000.0,
+            direct / 1000.0,
+            seconds / 60.0
+        );
+        &straight[..]
+    };
     let points = leg_points(i, times, stops_wgs, line);
-    if tx.send(RouteMsg::Leg { index: i, points }).is_err() {
+    let metres = polyline_metres(line);
+    if tx
+        .send(RouteMsg::Leg {
+            index: i,
+            points,
+            metres,
+        })
+        .is_err()
+    {
         return false;
     }
     let d = resolved.fetch_add(1, Ordering::Relaxed) + 1;
@@ -817,14 +935,18 @@ fn plan_routes(times: &[(i64, i64)], stops_wgs: &[(f64, f64)], tx: &mpsc::Sender
                                     return;
                                 }
                                 let (a, b) = (stops_wgs[i], stops_wgs[i + 1]);
-                                let key = leg_key(a, b);
-                                let line = cache.get(&key).cloned().or_else(|| {
-                                    let line = osrm_route(a, b);
-                                    if let Some(line) = &line {
-                                        fetched.lock().unwrap().insert(key, line.clone());
-                                    }
-                                    line
-                                });
+                                let line = if hav(a.0, a.1, b.0, b.1) < ROUTE_MIN_M {
+                                    Some(vec![a, b])
+                                } else {
+                                    let key = leg_key(a, b);
+                                    cache.get(&key).cloned().or_else(|| {
+                                        let line = osrm_route(a, b);
+                                        if let Some(line) = &line {
+                                            fetched.lock().unwrap().insert(key, line.clone());
+                                        }
+                                        line
+                                    })
+                                };
                                 match line {
                                     Some(line) => {
                                         if !send_leg(
@@ -1053,6 +1175,17 @@ pub struct MapModel {
     legs: Vec<Vec<TrackPoint>>,
     /// How many legs have their road answer, for the status line.
     legs_routed: usize,
+    /// How long each leg is, in metres: the straight line between its two
+    /// stops until the road answer lands, the road afterwards. Summed for the
+    /// trip's total.
+    leg_metres: Vec<f64>,
+    /// What the scan found, for the summary card: photographs seen, placed,
+    /// carrying their own fix, placed by time, and the days they span.
+    pub n_photos: usize,
+    pub n_placed: usize,
+    pub n_gps: usize,
+    pub n_orphan: usize,
+    pub n_days: usize,
     // Tiles.
     tiles: HashMap<TileKey, Rc<Image>>,
     /// What `tiles` holds, in bytes of decoded RGBA.
@@ -1094,6 +1227,12 @@ impl MapModel {
             route_rx: None,
             legs: Vec::new(),
             legs_routed: 0,
+            leg_metres: Vec::new(),
+            n_photos: 0,
+            n_placed: 0,
+            n_gps: 0,
+            n_orphan: 0,
+            n_days: 0,
             tiles: HashMap::new(),
             tile_bytes: 0,
             inflight: HashSet::new(),
@@ -1114,6 +1253,7 @@ impl MapModel {
         self.track.clear();
         self.legs.clear();
         self.legs_routed = 0;
+        self.leg_metres.clear();
         self.playing = false;
         self.playhead = 0;
         self.selected = None;
@@ -1160,12 +1300,19 @@ impl MapModel {
             let mut disconnected = false;
             loop {
                 match rx.try_recv() {
-                    Ok(RouteMsg::Leg { index, points }) => {
+                    Ok(RouteMsg::Leg {
+                        index,
+                        points,
+                        metres,
+                    }) => {
                         // The road answer replaces the straight stand-in and
                         // the track is re-flattened -- a memcpy-grade rebuild
-                        // a few times a second while planning runs.
+                        // a few times a second while planning runs. The leg's
+                        // length is replaced with it, so the total on the card
+                        // grows from crow-flies towards the real drive.
                         if index < self.legs.len() {
                             self.legs[index] = points;
+                            self.leg_metres[index] = metres;
                             self.legs_routed += 1;
                             self.track = self.legs.concat();
                         }
@@ -1189,10 +1336,21 @@ impl MapModel {
                 self.phase = MapPhase::Ready;
                 self.status = String::new();
                 map_dbg!(
-                    "route done: {}/{} legs on roads",
+                    "route done: {}/{} legs on roads, {:.1} km total",
                     self.legs_routed,
-                    self.legs.len()
+                    self.legs.len(),
+                    self.total_km()
                 );
+                if debug_log().is_some() {
+                    // The legs that make up most of the total, when the
+                    // number on the card is being questioned.
+                    let mut longest: Vec<(usize, f64)> =
+                        self.leg_metres.iter().copied().enumerate().collect();
+                    longest.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    for (i, m) in longest.into_iter().take(6) {
+                        map_dbg!("  leg {i}: {:.1} km", m / 1000.0);
+                    }
+                }
                 changed = true;
             }
         }
@@ -1237,8 +1395,15 @@ impl MapModel {
             n_drift,
             n_orphan,
             n_photos,
+            n_placed,
+            n_days,
         } = outcome;
         self.stops = stops;
+        self.n_photos = n_photos;
+        self.n_placed = n_placed;
+        self.n_gps = n_gps;
+        self.n_orphan = n_orphan;
+        self.n_days = n_days;
         if self.stops.len() < 2 {
             self.phase = MapPhase::Ready;
             self.status =
@@ -1267,11 +1432,44 @@ impl MapModel {
         self.legs = (0..times.len() - 1)
             .map(|i| straight_leg(i, &times, &stops_wgs))
             .collect();
+        // Crow-flies to begin with, for the same reason the straight legs are
+        // drawn: the card has a number from the first frame, and each road
+        // answer corrects its own leg.
+        self.leg_metres = (0..times.len() - 1)
+            .map(|i| {
+                hav(
+                    stops_wgs[i].0,
+                    stops_wgs[i].1,
+                    stops_wgs[i + 1].0,
+                    stops_wgs[i + 1].1,
+                )
+            })
+            .collect();
         self.track = self.legs.concat();
         map_dbg!(
             "scan applied: stops={} gps={n_gps} drift={n_drift} orphan={n_orphan}",
             self.stops.len()
         );
+        if debug_log().is_some() {
+            for (i, (s, w)) in self.stops.iter().zip(&stops_wgs).enumerate() {
+                map_dbg!(
+                    "  stop {i}: {:.5},{:.5} {} ~ {} {} photos, first {}",
+                    w.0,
+                    w.1,
+                    Dt::from_epoch_ms(s.start_ms).md_hm(),
+                    Dt::from_epoch_ms(s.end_ms).md_hm(),
+                    s.photos.len(),
+                    s.photos
+                        .first()
+                        .map(|p| p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned())
+                        .unwrap_or_default()
+                );
+            }
+        }
         let (tx, rx) = mpsc::channel();
         plan_routes(&times, &stops_wgs, &tx);
         self.route_rx = Some(rx);
@@ -1562,6 +1760,47 @@ impl MapModel {
         ))
     }
 
+    /// The whole journey, in kilometres: every leg's length added up.
+    pub fn total_km(&self) -> f64 {
+        self.leg_metres.iter().sum::<f64>() / 1000.0
+    }
+
+    /// The summary card, one line per element -- what the standalone tool
+    /// prints in the corner of its page: how many photographs are on the map,
+    /// how many places they were taken, how long the trip took and how far it
+    /// went, and the photographs that could not be placed at all.
+    ///
+    /// Empty until the journey is settled: a total that is still crow-flies
+    /// for half the legs is a wrong number, not an early one.
+    pub fn summary(&self) -> Vec<String> {
+        if !self.route_ready() {
+            return Vec::new();
+        }
+        let mut lines = vec![
+            format!("照片 {} 张 · 停留点 {} 个", self.n_placed, self.stops.len()),
+            format!("{} 天 · 全程约 {:.1} 公里", self.n_days, self.total_km()),
+            format!(
+                "{} → {}",
+                Dt::from_epoch_ms(self.t0).md_hm(),
+                Dt::from_epoch_ms(self.t1).md_hm()
+            ),
+        ];
+        let mut notes = Vec::new();
+        if self.n_orphan > 0 {
+            notes.push(format!("{} 张按时间归位", self.n_orphan));
+        }
+        if self.n_photos > self.n_placed {
+            notes.push(format!(
+                "{} 张无拍摄时间未上图",
+                self.n_photos - self.n_placed
+            ));
+        }
+        if !notes.is_empty() {
+            lines.push(notes.join(" · "));
+        }
+        lines
+    }
+
     /// The playhead's clock, formatted for the control bar.
     pub fn playhead_display(&self) -> String {
         if self.track.is_empty() {
@@ -1638,7 +1877,7 @@ mod tests {
             row(2023, 19, 12, 38.1, 102.1, "b.jpg"),
         ];
         let (kept, dropped) = filter_outliers(&rows, JUMP_KM);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped.len(), 1);
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|r| r.lat > 0.0));
     }
@@ -1653,8 +1892,167 @@ mod tests {
             row(2023, 19, 18, 34.0, 105.0, "c.jpg"),
         ];
         let (kept, dropped) = filter_outliers(&rows, JUMP_KM);
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         assert_eq!(kept.len(), 3);
+    }
+
+    #[test]
+    fn a_drifted_fix_keeps_its_photograph_on_the_map() {
+        // The fix is thrown away; the photograph is not. It rejoins the trip
+        // at the time it was taken, the way one with no fix at all does.
+        let rows = vec![
+            row(2023, 19, 10, 38.0, 102.0, "a.jpg"),
+            row(2023, 19, 11, -5.0, -90.0, "drift.jpg"),
+            row(2023, 19, 12, 38.1, 102.1, "b.jpg"),
+        ];
+        let (kept, dropped) = filter_outliers(&rows, JUMP_KM);
+        let orphans: Vec<(Dt, PathBuf)> = dropped.into_iter().map(|r| (r.t, r.file)).collect();
+        let (stops, _) = cluster_stops(&kept, orphans);
+        let placed: Vec<&PathBuf> = stops.iter().flat_map(|s| s.photos.iter()).collect();
+        assert_eq!(placed.len(), 3, "every photograph is somewhere");
+        assert!(placed.iter().any(|p| p.ends_with("drift.jpg")));
+    }
+
+    #[test]
+    fn near_in_place_and_near_in_time_is_one_stop() {
+        // Two photographs metres apart an hour apart are one stop; the same
+        // place a day later is another; and a hundred kilometres away is a
+        // third however close in time.
+        let rows = vec![
+            row(2023, 19, 10, 38.0000, 102.0000, "a.jpg"),
+            row(2023, 19, 11, 38.0005, 102.0005, "b.jpg"),
+            row(2023, 19, 13, 39.0000, 103.0000, "c.jpg"),
+            row(2023, 20, 10, 38.0000, 102.0000, "d.jpg"),
+        ];
+        let (stops, _) = cluster_stops(&rows, Vec::new());
+        assert_eq!(stops.len(), 3);
+        assert_eq!(stops[0].photos.len(), 2);
+        assert_eq!(count_days(rows.iter().map(|r| r.t)), 2);
+    }
+
+    #[test]
+    fn photographs_without_a_fix_land_in_the_stop_they_were_taken_during() {
+        let rows = vec![
+            row(2023, 19, 10, 38.0, 102.0, "a.jpg"),
+            row(2023, 19, 20, 39.0, 103.0, "b.jpg"),
+        ];
+        let orphans = vec![(
+            Dt {
+                y: 2023,
+                mo: 7,
+                d: 19,
+                h: 19,
+                mi: 30,
+                s: 0,
+            },
+            PathBuf::from("nogps.jpg"),
+        )];
+        let (stops, _) = cluster_stops(&rows, orphans);
+        assert_eq!(stops.len(), 2);
+        assert!(stops[1].photos.iter().any(|p| p.ends_with("nogps.jpg")));
+    }
+
+    #[test]
+    fn a_hundred_kilometre_answer_between_neighbours_is_not_believed() {
+        // The 川西 case: two stops 1.9 km apart, photographs two minutes
+        // apart, and a road answer of 112.8 km because the bridge between
+        // them is not in OpenStreetMap.
+        assert!(!road_is_plausible(1_900.0, 112_800.0, 120.0));
+        // A hairpin climb ten times its crow-flies distance, driven in the
+        // fifty minutes the photographs say it took, is a road.
+        assert!(road_is_plausible(3_000.0, 32_000.0, 50.0 * 60.0));
+        // A long way round a short block: the ratio is wild, the excess is
+        // metres, and nothing was driven impossibly fast.
+        assert!(road_is_plausible(120.0, 2_000.0, 300.0));
+        // Motorway pace over a long leg stays plausible.
+        assert!(road_is_plausible(300_000.0, 380_000.0, 4.0 * 3600.0));
+        // A road in proportion to the ground is never questioned, however
+        // impossible the minute between the two photographs bounding it: the
+        // clocks are what is wrong there, not the route.
+        assert!(road_is_plausible(5_400.0, 8_300.0, 60.0));
+        // With no gap between the two stops to reason about, the ratio is
+        // all there is.
+        assert!(!road_is_plausible(1_900.0, 112_800.0, 0.0));
+    }
+
+    #[test]
+    fn the_trip_length_is_every_leg_added_up() {
+        let mut model = MapModel::new();
+        model.leg_metres = vec![1_000.0, 2_500.0, 500.0];
+        assert!((model.total_km() - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_road_answer_corrects_its_own_leg_of_the_total() {
+        // The straight stand-in counts until the road lands, then the road
+        // does -- the total is never the sum of both.
+        let mut model = MapModel::new();
+        model.legs = vec![Vec::new(), Vec::new()];
+        model.leg_metres = vec![10_000.0, 10_000.0];
+        let (tx, rx) = mpsc::channel();
+        model.route_rx = Some(rx);
+        tx.send(RouteMsg::Leg {
+            index: 1,
+            points: Vec::new(),
+            metres: 14_000.0,
+        })
+        .expect("send");
+        drop(tx);
+        model.pump();
+        assert!((model.total_km() - 24.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_summary_accounts_for_every_photograph_the_album_scanned() {
+        let mut model = MapModel::new();
+        model.phase = MapPhase::Ready;
+        model.track = vec![
+            TrackPoint {
+                x: 0.0,
+                y: 0.0,
+                t: 0,
+            },
+            TrackPoint {
+                x: 1.0,
+                y: 1.0,
+                t: 1,
+            },
+        ];
+        model.stops = vec![
+            MapStop {
+                x: 0.0,
+                y: 0.0,
+                start_ms: 0,
+                end_ms: 1,
+                photos: Vec::new(),
+            },
+            MapStop {
+                x: 1.0,
+                y: 1.0,
+                start_ms: 2,
+                end_ms: 3,
+                photos: Vec::new(),
+            },
+        ];
+        model.leg_metres = vec![12_345.0];
+        model.n_photos = 100;
+        model.n_placed = 97;
+        model.n_orphan = 9;
+        model.n_days = 4;
+        let summary = model.summary();
+        assert!(summary[0].contains("97"), "{summary:?}");
+        assert!(summary[0].contains('2'), "two stops: {summary:?}");
+        assert!(summary[1].contains("12.3"), "{summary:?}");
+        assert!(summary[1].contains('4'), "{summary:?}");
+        assert!(
+            summary[3].contains('9') && summary[3].contains('3'),
+            "{summary:?}"
+        );
+
+        // Nothing is claimed while the planner is still working: a total that
+        // is half crow-flies is a wrong number, not an early one.
+        model.phase = MapPhase::Routing;
+        assert!(model.summary().is_empty());
     }
 
     #[test]
