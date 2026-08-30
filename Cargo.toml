@@ -48,6 +48,23 @@ image = { version = "0.25", default-features = false, features = [
 cc = "1"
 
 [profile.release]
-# The engine is large and mostly untouched by the application, so the link is
-# the slow part of a release build rather than the codegen.
+# One codegen unit per crate: the shipped binary is compiled as a whole so that
+# nothing is optimised across a boundary that need not be there.
+#
+# It is not free. Codegen is the slow half of this build, not the link -- the
+# link is about a second, while `rustflutter` spends 51s in codegen here and 14s
+# when the work is spread out. A codegen unit is also the unit of parallelism,
+# so one of them is one thread, and a full build holds a single core busy for a
+# minute and a half while the other nineteen wait. Build with `--profile quick`
+# below while working; keep this one for what is shipped.
 codegen-units = 1
+
+# The same build, spread across the machine. Everything is inherited from
+# `release` except the one setting that serialises it, so the binary behaves the
+# same and is merely optimised a little less well.
+#
+# This has its own directory under target/, so the first build after switching
+# is a full one and the tree grows by the size of another.
+[profile.quick]
+inherits = "release"
+codegen-units = 256
