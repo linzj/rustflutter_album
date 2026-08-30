@@ -36,6 +36,7 @@ use rustflutter::widgets::{
 
 use crate::album::Album;
 use crate::grid::{self, GridMetrics};
+use crate::map_view::{self, MAP_BUTTON};
 
 /// The toolbar's height: a 44-pixel button with 8 above and below.
 pub const TOOLBAR_HEIGHT: f32 = 60.0;
@@ -103,7 +104,10 @@ pub struct AlbumApp {
 
 impl AlbumApp {
     pub fn new(model: Rc<RefCell<Album>>) -> AlbumApp {
-        AlbumApp { model, sink: Rc::new(RefCell::new(None)) }
+        AlbumApp {
+            model,
+            sink: Rc::new(RefCell::new(None)),
+        }
     }
 }
 
@@ -180,8 +184,25 @@ impl WidgetApplication for AlbumApp {
         // each is a reason the next frame will differ from this one. When none
         // of them holds nothing asks, and the engine goes idle in front of a
         // finished album.
-        if self.model.borrow().is_busy() {
+        let mut album = self.model.borrow_mut();
+        if album.is_busy() {
             context.scheduler.request_frame();
+        } else if album.map.loading() && !album.map.poll_armed {
+            // Map background work repaints on arrival, but arrivals are only
+            // collected on a frame -- so while it runs, poll gently. A plain
+            // throttled request_frame cannot do this: the request only chains
+            // frame to frame, and skipping one stops the clock. The task
+            // executor's delayed drain is the framework's "later": the sleep
+            // wakes the event loop in 140 ms, the wake counts as a reason for
+            // one more frame, and that frame's pump is the poll.
+            album.map.poll_armed = true;
+            let model = Rc::clone(&self.model);
+            rustflutter::task::spawn(async move {
+                rustflutter::task::sleep(std::time::Duration::from_millis(140)).await;
+                if let Ok(mut album) = model.try_borrow_mut() {
+                    album.map.poll_armed = false;
+                }
+            });
         }
     }
 }
@@ -213,8 +234,17 @@ impl StatefulComponent for HomePage {
         let viewport_height = (self.size.height - TOOLBAR_HEIGHT).max(0.0);
         let count = self.model.borrow().photos.len();
         let metrics = GridMetrics::new(self.size.width, count);
-        state.scroll.set_extent(metrics.max_scroll(viewport_height), viewport_height);
-        state.scroll.advance(frame_time_micros)
+        state
+            .scroll
+            .set_extent(metrics.max_scroll(viewport_height), viewport_height);
+        let mut again = state.scroll.advance(frame_time_micros);
+        // The map's playback is the page's other animation. It advances here,
+        // beside the fling, because here is where the frame clock lives.
+        let mut album = self.model.borrow_mut();
+        if album.map_mode && album.map.advance(frame_time_micros) {
+            again = true;
+        }
+        again
     }
 
     fn build(
@@ -231,13 +261,16 @@ impl StatefulComponent for HomePage {
         let theme = theme_of(context);
         let viewport_height = (self.size.height - TOOLBAR_HEIGHT).max(0.0);
 
-        let (metrics, scroll, visible, count, status, scanning, viewing) = {
+        let (metrics, scroll, visible, count, status, scanning, viewing, map_mode) = {
             let mut guard = self.model.borrow_mut();
             let album = &mut *guard;
             let count = album.photos.len();
 
             let metrics = GridMetrics::new(self.size.width, count);
-            let scroll = state.scroll.offset.clamp(0.0, metrics.max_scroll(viewport_height));
+            let scroll = state
+                .scroll
+                .offset
+                .clamp(0.0, metrics.max_scroll(viewport_height));
             let rows = metrics.visible_rows(scroll, viewport_height);
             let visible = metrics.indices(rows.clone(), count);
 
@@ -248,9 +281,18 @@ impl StatefulComponent for HomePage {
             // Computed even while the viewer is covering the grid, and
             // deliberately: it is arithmetic, the decodes it asks for have
             // already happened, and it means closing the viewer returns to a
-            // grid of photographs rather than one of placeholders.
-            let wanted = metrics.indices(metrics.with_overscan(rows), count);
-            album.thumbnails.set_window(album.photos[wanted].to_vec());
+            // grid of photographs rather than one of placeholders. The map
+            // page asks for its own window instead: the photographs of the
+            // stop its strip is showing.
+            if album.map_mode {
+                if let Some(stop) = album.map.display_stop() {
+                    let photos = album.map.stops[stop].photos.clone();
+                    album.thumbnails.set_window(photos);
+                }
+            } else {
+                let wanted = metrics.indices(metrics.with_overscan(rows), count);
+                album.thumbnails.set_window(album.photos[wanted].to_vec());
+            }
 
             // The first frame that has both the picture and the window it is
             // going into is the frame that can size it.
@@ -264,6 +306,7 @@ impl StatefulComponent for HomePage {
                 album.status.clone(),
                 album.is_scanning(),
                 album.viewer.is_open(),
+                album.map_mode,
             )
         };
 
@@ -285,11 +328,31 @@ impl StatefulComponent for HomePage {
             theme,
             status,
             scanning,
+            map_mode,
             state.pressed,
             handle.clone(),
             Rc::clone(&self.model),
             context.frame_time_micros(),
         );
+
+        // The map page: the toolbar stays -- it is the way back to the grid --
+        // and everything under it is the painter's.
+        if map_mode {
+            let area = Size::new(self.size.width, viewport_height);
+            let page = map_view::map_page(area, state.pressed, handle, Rc::clone(&self.model));
+            return many(vec![toolbar, page], move |children| {
+                let mut children = children.into_iter();
+                let (Some(toolbar), Some(page)) = (children.next(), children.next()) else {
+                    return boxed(Empty);
+                };
+                boxed(
+                    RenderFlex::column()
+                        .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                        .push(toolbar)
+                        .push_flex(Expanded::new(page)),
+                )
+            });
+        }
         // Two hundred and forty photographs is a long way down with nothing to
         // say how far. The bar wraps the grid rather than sitting beside it in
         // a stack, which is the original's arrangement too: a scrollbar is an
@@ -338,6 +401,7 @@ fn toolbar(
     theme: Rc<Theme>,
     status: String,
     scanning: bool,
+    map_mode: bool,
     pressed: Option<u64>,
     handle: StateHandle<HomeState>,
     model: Rc<RefCell<Album>>,
@@ -349,6 +413,7 @@ fn toolbar(
             PointerHandlers::new()
                 .with_tap({
                     let handle = handle.clone();
+                    let model = Rc::clone(&model);
                     move |_| {
                         // Opens the dialog on a thread of its own; the answer
                         // arrives through `Album::pump` a frame or many later.
@@ -356,9 +421,40 @@ fn toolbar(
                         handle.set_state(|state| state.revision += 1);
                     }
                 })
+                .with_press_change({
+                    let handle = handle.clone();
+                    move |down| {
+                        handle.set_state(move |state| {
+                            state.pressed = if down { Some(PICK_BUTTON) } else { None };
+                        });
+                    }
+                }),
+        );
+
+    // The grid/map toggle. The label says where a tap takes you, not where
+    // you are -- the same convention as a door marked "push".
+    let map_toggle = Button::new(MAP_BUTTON, if map_mode { "网格" } else { "地图" })
+        .with_pressed(pressed == Some(MAP_BUTTON))
+        .with_handlers(
+            PointerHandlers::new()
+                .with_tap({
+                    let handle = handle.clone();
+                    move |_| {
+                        let mut album = model.borrow_mut();
+                        album.map_mode = !album.map_mode;
+                        // A replay only advances on the map page; left running
+                        // in the grid it would hold the frame loop open for
+                        // nothing, invisible.
+                        if !album.map_mode {
+                            album.map.playing = false;
+                        }
+                        drop(album);
+                        handle.set_state(|state| state.revision += 1);
+                    }
+                })
                 .with_press_change(move |down| {
                     handle.set_state(move |state| {
-                        state.pressed = if down { Some(PICK_BUTTON) } else { None };
+                        state.pressed = if down { Some(MAP_BUTTON) } else { None };
                     });
                 }),
         );
@@ -374,34 +470,40 @@ fn toolbar(
         leaf(|| SizedBox::new(22.0, 22.0))
     };
 
-    many(vec![component(button), spinner], move |children| {
-        let mut children = children.into_iter();
-        let (Some(button), Some(spinner)) = (children.next(), children.next()) else {
-            return boxed(Empty);
-        };
-        let row = RenderFlex::row()
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(12.0)
-            .push(button)
-            // One line, clipped rather than wrapped: the status is a folder's
-            // worth of counting, and a toolbar that grows a second line as the
-            // number passes ten thousand would move the grid under the reader.
-            .push_flex(Expanded::new(
-                Text::new(status.clone())
-                    .with_size(theme.body_size)
-                    .with_color(theme.text)
-                    .with_max_lines(1),
-            ))
-            .push(spinner);
+    many(
+        vec![component(button), component(map_toggle), spinner],
+        move |children| {
+            let mut children = children.into_iter();
+            let (Some(button), Some(map_toggle), Some(spinner)) =
+                (children.next(), children.next(), children.next())
+            else {
+                return boxed(Empty);
+            };
+            let row = RenderFlex::row()
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(12.0)
+                .push(button)
+                .push(map_toggle)
+                // One line, clipped rather than wrapped: the status is a folder's
+                // worth of counting, and a toolbar that grows a second line as the
+                // number passes ten thousand would move the grid under the reader.
+                .push_flex(Expanded::new(
+                    Text::new(status.clone())
+                        .with_size(theme.body_size)
+                        .with_color(theme.text)
+                        .with_max_lines(1),
+                ))
+                .push(spinner);
 
-        boxed(
-            Container::new()
-                .with_color(theme.surface)
-                .with_height(TOOLBAR_HEIGHT)
-                .with_padding(EdgeInsets::symmetric(12.0, 8.0))
-                .with_child(row),
-        )
-    })
+            boxed(
+                Container::new()
+                    .with_color(theme.surface)
+                    .with_height(TOOLBAR_HEIGHT)
+                    .with_padding(EdgeInsets::symmetric(12.0, 8.0))
+                    .with_child(row),
+            )
+        },
+    )
 }
 
 /// The grid plus the one line of wiring the [`Scrollbar`] around it needs.
@@ -423,7 +525,8 @@ struct GridWithSink {
 
 impl Component for GridWithSink {
     fn build(&self, context: &mut rustflutter::framework::BuildContext) -> AnyWidget {
-        self.scroll.set_notification_sink(context.notification_sink());
+        self.scroll
+            .set_notification_sink(context.notification_sink());
         grid_area(
             self.metrics,
             self.offset,
@@ -588,9 +691,12 @@ fn viewer_overlay(
 
     many(vec![picture, close, previous, next], move |children| {
         let mut children = children.into_iter();
-        let (Some(picture), Some(close), Some(previous), Some(next)) =
-            (children.next(), children.next(), children.next(), children.next())
-        else {
+        let (Some(picture), Some(close), Some(previous), Some(next)) = (
+            children.next(),
+            children.next(),
+            children.next(),
+            children.next(),
+        ) else {
             return boxed(Empty);
         };
 
@@ -628,12 +734,18 @@ fn viewer_overlay(
         }
 
         stack = stack
-            .push_positioned(close, at(right_edge, CONTROL_INSET, CONTROL_WIDTH, CONTROL_HEIGHT))
+            .push_positioned(
+                close,
+                at(right_edge, CONTROL_INSET, CONTROL_WIDTH, CONTROL_HEIGHT),
+            )
             .push_positioned(
                 previous,
                 at(CONTROL_INSET, controls_top, CONTROL_WIDTH, CONTROL_HEIGHT),
             )
-            .push_positioned(next, at(right_edge, controls_top, CONTROL_WIDTH, CONTROL_HEIGHT));
+            .push_positioned(
+                next,
+                at(right_edge, controls_top, CONTROL_WIDTH, CONTROL_HEIGHT),
+            );
 
         boxed(RenderClipRect::new(stack))
     })
@@ -655,11 +767,10 @@ fn picture_area(
             let handle = handle.clone();
             let model = Rc::clone(&model);
             move |scroll| {
-                model.borrow_mut().viewer.zoom_notch(
-                    scroll.delta.dy,
-                    scroll.local_position,
-                    view,
-                );
+                model
+                    .borrow_mut()
+                    .viewer
+                    .zoom_notch(scroll.delta.dy, scroll.local_position, view);
                 handle.set_state(|state| state.revision += 1);
             }
         })
@@ -671,7 +782,10 @@ fn picture_area(
             let handle = handle.clone();
             let model = Rc::clone(&model);
             move |tap| {
-                model.borrow_mut().viewer.toggle_zoom(tap.local_position, view);
+                model
+                    .borrow_mut()
+                    .viewer
+                    .toggle_zoom(tap.local_position, view);
                 handle.set_state(|state| state.revision += 1);
             }
         })
@@ -695,7 +809,9 @@ fn picture_area(
             let model = Rc::clone(&model);
             move |scale| {
                 let mut guard = model.borrow_mut();
-                guard.viewer.pinch(scale.scale, scale.local_focal_point, view);
+                guard
+                    .viewer
+                    .pinch(scale.scale, scale.local_focal_point, view);
                 guard.viewer.pan(scale.focal_delta);
                 drop(guard);
                 handle.set_state(|state| state.revision += 1);
@@ -722,8 +838,9 @@ fn overlay_button(
     model: Rc<RefCell<Album>>,
     action: fn(&mut Album),
 ) -> AnyWidget {
-    let mut button =
-        Button::new(id, label).with_pressed(pressed == Some(id)).with_enabled(enabled);
+    let mut button = Button::new(id, label)
+        .with_pressed(pressed == Some(id))
+        .with_enabled(enabled);
     if enabled {
         let press_handle = handle.clone();
         button = button.with_handlers(
@@ -764,7 +881,11 @@ pub fn mount(model: Rc<RefCell<Album>>, size: Size) -> (ElementTree, BoxedWidget
     let mut tree = ElementTree::new();
     let app = provide(
         album_theme(),
-        stateful(HomePage { size, model, sink: Rc::new(RefCell::new(None)) }),
+        stateful(HomePage {
+            size,
+            model,
+            sink: Rc::new(RefCell::new(None)),
+        }),
     );
     tree.rebuild(app);
     let root = tree.build_render_tree().unwrap_or_else(|| boxed(Empty));
@@ -791,8 +912,9 @@ mod tests {
     /// above the decoder works on paths, so this exercises all of it.
     fn album_of(count: usize) -> Rc<RefCell<Album>> {
         let model = Rc::new(RefCell::new(Album::new()));
-        model.borrow_mut().photos =
-            (0..count).map(|index| PathBuf::from(format!("{index}.jpg"))).collect();
+        model.borrow_mut().photos = (0..count)
+            .map(|index| PathBuf::from(format!("{index}.jpg")))
+            .collect();
         model
     }
 
@@ -920,7 +1042,10 @@ mod tests {
 
         // The handler called set_state, so the page is dirty; rebuilding is
         // what re-runs the arithmetic and asks for a new window.
-        assert!(tree.rebuild_dirty() > 0, "the scroll did not mark anything dirty");
+        assert!(
+            tree.rebuild_dirty() > 0,
+            "the scroll did not mark anything dirty"
+        );
         let mut root = tree.build_render_tree().expect("the tree has a root");
         root.layout(BoxConstraints::tight(size.width, size.height));
 
@@ -939,7 +1064,11 @@ mod tests {
             first.len(),
             second.len()
         );
-        assert!(second.len() < 200, "{} of 5000 wanted at once", second.len());
+        assert!(
+            second.len() < 200,
+            "{} of 5000 wanted at once",
+            second.len()
+        );
     }
 
     /// One touch event of a flick, at a stated moment. The clock is the point:
@@ -965,7 +1094,10 @@ mod tests {
 
     /// One finger of a two-finger gesture.
     fn finger(id: i64, at: Offset, change: PointerChange, micros: i64) -> PointerEvent {
-        PointerEvent { pointer_id: id, ..touch(at, change, Offset::ZERO, micros) }
+        PointerEvent {
+            pointer_id: id,
+            ..touch(at, change, Offset::ZERO, micros)
+        }
     }
 
     /// Pinching the open photograph, end to end.
@@ -981,24 +1113,42 @@ mod tests {
         let size = Size::new(900.0, 700.0);
         // A photograph that is already decoded: this test is about the
         // gesture, and these paths have no files behind them.
-        model.borrow_mut().viewer.open_decoded(0, Size::new(4000.0, 3000.0));
+        model
+            .borrow_mut()
+            .viewer
+            .open_decoded(0, Size::new(4000.0, 3000.0));
 
         let (tree, mut root) = mount(Rc::clone(&model), size);
         root.layout(BoxConstraints::tight(size.width, size.height));
         model.borrow_mut().viewer.fit_if_needed(size);
-        let fitted = model.borrow().viewer.destination().expect("an open photograph").1;
+        let fitted = model
+            .borrow()
+            .viewer
+            .destination()
+            .expect("an open photograph")
+            .1;
 
         let mut router = GestureRouter::new();
         let centre = Offset::new(size.width / 2.0, size.height / 2.0);
         let mut now = 1_000_000;
         router.dispatch(
             &root,
-            &finger(1, Offset::new(centre.dx - 50.0, centre.dy), PointerChange::Down, now),
+            &finger(
+                1,
+                Offset::new(centre.dx - 50.0, centre.dy),
+                PointerChange::Down,
+                now,
+            ),
         );
         now += 16_667;
         router.dispatch(
             &root,
-            &finger(2, Offset::new(centre.dx + 50.0, centre.dy), PointerChange::Down, now),
+            &finger(
+                2,
+                Offset::new(centre.dx + 50.0, centre.dy),
+                PointerChange::Down,
+                now,
+            ),
         );
         // Both fingers out to twice the separation, four frames apiece.
         for step in 1..=4 {
@@ -1006,12 +1156,22 @@ mod tests {
             now += 16_667;
             router.dispatch(
                 &root,
-                &finger(1, Offset::new(centre.dx - spread, centre.dy), PointerChange::Move, now),
+                &finger(
+                    1,
+                    Offset::new(centre.dx - spread, centre.dy),
+                    PointerChange::Move,
+                    now,
+                ),
             );
             now += 16_667;
             router.dispatch(
                 &root,
-                &finger(2, Offset::new(centre.dx + spread, centre.dy), PointerChange::Move, now),
+                &finger(
+                    2,
+                    Offset::new(centre.dx + spread, centre.dy),
+                    PointerChange::Move,
+                    now,
+                ),
             );
         }
 
@@ -1077,7 +1237,10 @@ mod tests {
             rebuilt.layout(BoxConstraints::tight(size.width, size.height));
             now += 16_667;
             frames += 1;
-            assert!(frames < 300, "a fling should not still be going five seconds later");
+            assert!(
+                frames < 300,
+                "a fling should not still be going five seconds later"
+            );
             if !tree.advance_frame(now) {
                 break;
             }
@@ -1114,7 +1277,11 @@ mod tests {
         );
         let root = tap(&mut tree, &root, &mut router, at, size);
 
-        assert_eq!(model.borrow().viewer.index(), Some(0), "the wrong photograph opened");
+        assert_eq!(
+            model.borrow().viewer.index(),
+            Some(0),
+            "the wrong photograph opened"
+        );
 
         // And the overlay has taken the screen: a tap where a different cell
         // would be does not change which photograph is open, because the grid
@@ -1146,7 +1313,10 @@ mod tests {
         );
         let _ = tap(&mut tree, &root, &mut router, at, size);
 
-        assert!(!model.borrow().viewer.is_open(), "the close button did not close it");
+        assert!(
+            !model.borrow().viewer.is_open(),
+            "the close button did not close it"
+        );
     }
 
     #[test]
@@ -1251,9 +1421,11 @@ mod tests {
         let model = album_of(20);
         let mut app = AlbumApp::new(Rc::clone(&model));
         let keyboard = Keyboard::new();
-        for logical in
-            [LogicalKey::ESCAPE, LogicalKey::ARROW_LEFT, LogicalKey::ARROW_RIGHT]
-        {
+        for logical in [
+            LogicalKey::ESCAPE,
+            LogicalKey::ARROW_LEFT,
+            LogicalKey::ARROW_RIGHT,
+        ] {
             assert!(!app.on_key(&key(logical), &keyboard));
         }
     }

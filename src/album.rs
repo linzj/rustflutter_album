@@ -13,6 +13,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use crate::map::MapModel;
 use crate::native;
 use crate::scanner::{Scan, Scanner};
 use crate::thumbnails::Thumbnails;
@@ -30,6 +31,12 @@ pub struct Album {
     /// The full-image viewer. Closed until a thumbnail is tapped, and while it
     /// is closed it costs a handful of `None`s.
     pub viewer: Viewer,
+    /// The travel map: where the photographs were taken. Fed the same photo
+    /// list the grid shows, once the walk that found it finishes.
+    pub map: MapModel,
+    /// Whether the map page is showing instead of the grid. A model field
+    /// rather than page state so the headless render can open on it.
+    pub map_mode: bool,
 
     scanner: Scanner,
     scan: Option<Scan>,
@@ -47,6 +54,8 @@ impl Album {
             folder: None,
             thumbnails: Thumbnails::with_default_workers(),
             viewer: Viewer::new(),
+            map: MapModel::new(),
+            map_mode: false,
             scanner: Scanner::new(),
             scan: None,
             picking: None,
@@ -92,8 +101,18 @@ impl Album {
                 } else {
                     format!("完成：共 {} 张图片", self.photos.len())
                 };
+                // The walk is done, so the map can start: it reads the same
+                // list the grid shows, subfolders and all.
+                if !self.photos.is_empty() {
+                    self.map.start(self.photos.clone());
+                }
                 changed = true;
             }
+        }
+
+        // The map's own pipelines: EXIF, routes, tiles.
+        if self.map.pump() {
+            changed = true;
         }
 
         // A decode that landed is a cell that can stop showing a placeholder.
@@ -116,7 +135,9 @@ impl Album {
     /// Out of range does nothing, which is what a tap on the empty part of a
     /// short last row produces.
     pub fn open_viewer(&mut self, index: usize) {
-        let Some(path) = self.photos.get(index) else { return };
+        let Some(path) = self.photos.get(index) else {
+            return;
+        };
         self.viewer.open(index, path.clone());
     }
 
@@ -133,6 +154,7 @@ impl Album {
             || self.picking.is_some()
             || self.thumbnails.is_busy()
             || self.viewer.is_busy()
+            || self.map.is_busy()
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -168,8 +190,9 @@ impl Album {
         self.photos.clear();
         self.thumbnails.clear();
         // The viewer holds an index into the list that is about to be emptied,
-        // so it goes with it.
+        // so it goes with it. So does the map: its stops are the old folder's.
         self.viewer.close();
+        self.map = MapModel::new();
         self.status = String::from("正在扫描…");
         self.folder = Some(root.clone());
         self.scan = Some(self.scanner.start(root));
@@ -209,6 +232,19 @@ impl Album {
             std::thread::yield_now();
         }
         self.viewer.pump();
+    }
+
+    /// Blocks until the map's pipelines have settled -- EXIF read, routes
+    /// planned, the tiles in flight delivered -- for the headless render.
+    /// Tiles beyond the deadline simply do not appear, which is the same
+    /// bargain the thumbnails make.
+    pub fn wait_for_map(&mut self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.map.loading() && !self.map.playing && std::time::Instant::now() < deadline {
+            self.pump();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.map.pump();
     }
 }
 
@@ -286,7 +322,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&other);
         std::fs::create_dir_all(&other).expect("temp dir");
         album.open(other.clone());
-        assert!(album.photos.is_empty(), "the previous folder's photos were kept");
+        assert!(
+            album.photos.is_empty(),
+            "the previous folder's photos were kept"
+        );
         album.wait_for_scan(std::time::Duration::from_secs(10));
         assert_eq!(album.status, "该文件夹下未找到图片");
 

@@ -21,6 +21,13 @@ crate-type = ["lib", "cdylib"]
 # rather than compiled is the C++ engine underneath them -- see build.rs.
 rustflutter = { path = "K:/rustflutter/src/flutter/rust/rustflutter" }
 
+# The travel map (src/map.rs): EXIF GPS reading, OSRM route planning and map
+# tile downloads. All pure Rust, compiled into the same executable -- the map
+# is a view inside the album, not a server or a second program.
+kamadak-exif = "0.5"
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
 [target.'cfg(not(windows))'.dependencies]
 # The decoder. On Windows this is WIC, reached through native/album_native_win.cc
 # -- the system codec, the embedded thumbnail fast path, and nothing to build.
