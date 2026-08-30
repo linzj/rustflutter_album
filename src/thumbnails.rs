@@ -51,6 +51,30 @@ pub const TARGET_WIDTH: i32 = 220;
 /// folder holds a thousand photographs or a million.
 pub const CACHE_CAPACITY: usize = 800;
 
+/// How many bytes of decoded thumbnail stay resident. Upstream Flutter's
+/// number, from `ImageCache._maximumSizeBytes`.
+///
+/// A count on its own does not bound memory: 800 landscape thumbnails are
+/// 100 MB and 800 portrait ones are twice that, because the count says nothing
+/// about the shape of what is counted. Every one of these is also a GPU
+/// texture, and the driver keeps a system-memory backing for each, so a
+/// thumbnail is charged roughly twice over against private bytes. Bounding the
+/// bytes is what makes the ceiling a number rather than a hope.
+///
+/// Whichever limit binds first wins. Neither may evict a thumbnail the screen
+/// is currently asking for -- see `evict`.
+pub const CACHE_CAPACITY_BYTES: usize = 100 * 1024 * 1024;
+
+/// What a decoded thumbnail of this size costs, in bytes of RGBA.
+///
+/// Saturating rather than wrapping: a negative or absurd size out of the
+/// decoder should read as expensive and be evicted, not as free and be kept.
+fn entry_bytes(width: i32, height: i32) -> usize {
+    (width.max(0) as usize)
+        .saturating_mul(height.max(0) as usize)
+        .saturating_mul(4)
+}
+
 /// One decode, on its way to a worker.
 struct Job {
     path: PathBuf,
@@ -75,6 +99,10 @@ struct Queue {
 struct Entry {
     image: Rc<Image>,
     used: u64,
+    /// What the entry costs, in bytes of RGBA. Recorded rather than asked of
+    /// the `Image`, because the size has to be subtractable after the image is
+    /// gone and `Image::size` is an FFI call besides.
+    bytes: usize,
 }
 
 /// The pipeline. Lives on the UI thread; the workers are behind the queue.
@@ -98,6 +126,11 @@ pub struct Thumbnails {
     /// whole design rests on ("what is wanted is bounded by the screen"), and
     /// an invariant nothing can read is an invariant nothing can check.
     window: Vec<PathBuf>,
+
+    /// What `cache` holds, in bytes. Kept as a running total rather than summed
+    /// on demand: eviction asks for it on every frame something lands, and a
+    /// walk of eight hundred entries to answer is a walk per frame.
+    bytes: usize,
 
     clock: u64,
     decoded: u64,
@@ -136,6 +169,7 @@ impl Thumbnails {
             pending: HashSet::new(),
             failed: HashSet::new(),
             window: Vec::new(),
+            bytes: 0,
             clock: 0,
             decoded: 0,
         }
@@ -226,8 +260,15 @@ impl Thumbnails {
                     let entry = Entry {
                         image: Rc::new(image),
                         used: self.clock,
+                        bytes: entry_bytes(thumbnail.width, thumbnail.height),
                     };
-                    self.cache.insert(decoded.path, entry);
+                    self.bytes += entry.bytes;
+                    // A path can land twice -- the window asked for it again
+                    // while a worker still held the first decode -- and the
+                    // replaced entry's bytes go with it.
+                    if let Some(replaced) = self.cache.insert(decoded.path, entry) {
+                        self.bytes -= replaced.bytes;
+                    }
                 }
                 None => {
                     self.failed.insert(decoded.path);
@@ -251,6 +292,11 @@ impl Thumbnails {
         self.cache.len()
     }
 
+    /// What the cache is holding, in bytes of decoded RGBA.
+    pub fn cached_bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub fn decoded_total(&self) -> u64 {
         self.decoded
     }
@@ -268,24 +314,39 @@ impl Thumbnails {
         }
         self.cache.clear();
         self.failed.clear();
+        self.bytes = 0;
     }
 
-    /// Drops least-recently-drawn entries until the cache is back at capacity.
+    /// Drops least-recently-drawn entries until the cache is back inside both
+    /// limits -- the count and the byte budget.
     ///
     /// A linear scan per eviction, which is cheap for the two reasons that
-    /// matter: it only runs when the cache is full, and it only runs on a
-    /// frame where something finished decoding.
+    /// matter: it only runs when the cache is over a limit, and it only runs on
+    /// a frame where something finished decoding.
+    ///
+    /// Nothing the screen is currently asking for is ever evicted, however far
+    /// over budget the cache is. Without that, a window wanting more than the
+    /// budget would evict what it just decoded, ask for it again next frame,
+    /// and decode the same screenful forever -- a busy loop that looks like a
+    /// flickering grid. The budget bounds what is kept *behind* the window, and
+    /// the window itself is bounded by the screen.
     fn evict(&mut self) {
-        while self.cache.len() > CACHE_CAPACITY {
+        while self.cache.len() > CACHE_CAPACITY || self.bytes > CACHE_CAPACITY_BYTES {
+            let wanted: HashSet<&Path> = self.window.iter().map(PathBuf::as_path).collect();
             let Some(oldest) = self
                 .cache
                 .iter()
+                .filter(|(path, _)| !wanted.contains(path.as_path()))
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(path, _)| path.clone())
             else {
+                // Everything left is on screen. Over budget and staying there
+                // is the right answer; the alternative is not drawing.
                 return;
             };
-            self.cache.remove(&oldest);
+            if let Some(dropped) = self.cache.remove(&oldest) {
+                self.bytes -= dropped.bytes;
+            }
         }
     }
 }
@@ -412,13 +473,72 @@ mod tests {
                 Entry {
                     image: Rc::new(image),
                     used: thumbnails.clock,
+                    bytes: 4,
                 },
             );
+            thumbnails.bytes += 4;
         }
         thumbnails.evict();
         assert_eq!(thumbnails.cached(), CACHE_CAPACITY);
+        assert_eq!(thumbnails.cached_bytes(), CACHE_CAPACITY * 4);
         // The oldest went first, so the newest are what is left.
         assert!(thumbnails.cache.contains_key(Path::new("809.jpg")));
         assert!(!thumbnails.cache.contains_key(Path::new("0.jpg")));
+    }
+
+    #[test]
+    fn eviction_keeps_the_cache_inside_its_byte_budget() {
+        let mut thumbnails = Thumbnails::new(1);
+        // Ten entries, each a tenth of the budget plus a little, so the count
+        // limit is nowhere near binding and only the bytes can evict.
+        let each = CACHE_CAPACITY_BYTES / 10 + 1;
+        for index in 0..10 {
+            thumbnails.clock += 1;
+            let image = Image::from_pixels(&[0u8; 4], 1, 1).expect("the stubbed engine allocates");
+            thumbnails.cache.insert(
+                PathBuf::from(format!("{index}.jpg")),
+                Entry {
+                    image: Rc::new(image),
+                    used: thumbnails.clock,
+                    bytes: each,
+                },
+            );
+            thumbnails.bytes += each;
+        }
+        assert!(thumbnails.cached() < CACHE_CAPACITY, "the count must not bind");
+        thumbnails.evict();
+        assert!(
+            thumbnails.cached_bytes() <= CACHE_CAPACITY_BYTES,
+            "over budget at {} bytes",
+            thumbnails.cached_bytes()
+        );
+        assert!(!thumbnails.cache.contains_key(Path::new("0.jpg")));
+        assert!(thumbnails.cache.contains_key(Path::new("9.jpg")));
+    }
+
+    #[test]
+    fn eviction_never_drops_what_the_screen_is_asking_for() {
+        let mut thumbnails = Thumbnails::new(1);
+        // Every entry is in the window and the cache is far over budget. The
+        // right answer is to stay over budget rather than evict a cell that is
+        // about to be drawn and asked for again.
+        let each = CACHE_CAPACITY_BYTES;
+        for index in 0..4 {
+            thumbnails.clock += 1;
+            let path = PathBuf::from(format!("{index}.jpg"));
+            let image = Image::from_pixels(&[0u8; 4], 1, 1).expect("the stubbed engine allocates");
+            thumbnails.cache.insert(
+                path.clone(),
+                Entry {
+                    image: Rc::new(image),
+                    used: thumbnails.clock,
+                    bytes: each,
+                },
+            );
+            thumbnails.bytes += each;
+            thumbnails.window.push(path);
+        }
+        thumbnails.evict();
+        assert_eq!(thumbnails.cached(), 4, "the window was evicted");
     }
 }

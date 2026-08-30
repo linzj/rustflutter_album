@@ -972,6 +972,17 @@ const MAX_INFLIGHT: usize = 24;
 /// on screen are re-asked for on the very next frame, so a clear costs one
 /// frame of placeholders rather than an eviction policy.
 const MAX_CACHED_TILES: usize = 600;
+/// Bytes of decoded tile held, as the other half of the same limit.
+///
+/// The count alone does not bound the memory, because it says nothing about
+/// how big a tile is: six hundred 256-pixel tiles are 157 MB and six hundred
+/// 512-pixel ones are four times that, and which arrives is the tile server's
+/// decision rather than ours. Each is a GPU texture with a system-memory
+/// backing besides, so the true cost is roughly twice what the pixels say.
+///
+/// 64 MB is about 250 tiles at 256 pixels -- twice what a 4K window shows at
+/// once, so the screenful is never what trips the limit.
+const MAX_CACHED_TILE_BYTES: usize = 64 * 1024 * 1024;
 const TILE_WORKERS: usize = 4;
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1055,8 @@ pub struct MapModel {
     legs_routed: usize,
     // Tiles.
     tiles: HashMap<TileKey, Rc<Image>>,
+    /// What `tiles` holds, in bytes of decoded RGBA.
+    tile_bytes: usize,
     inflight: HashSet<TileKey>,
     /// Failed fetches and when. A failure is not a verdict -- the tile server
     /// rate-limits bursts -- so after a cooldown the key may be asked again.
@@ -1082,6 +1095,7 @@ impl MapModel {
             legs: Vec::new(),
             legs_routed: 0,
             tiles: HashMap::new(),
+            tile_bytes: 0,
             inflight: HashSet::new(),
             failed: HashMap::new(),
             tile_req: None,
@@ -1187,10 +1201,23 @@ impl MapModel {
             self.inflight.remove(&key);
             match bytes.and_then(|b| Image::decode(&b)) {
                 Some(image) => {
-                    if self.tiles.len() >= MAX_CACHED_TILES {
+                    let (width, height) = image.size();
+                    let bytes = (width.max(0) as usize)
+                        .saturating_mul(height.max(0) as usize)
+                        .saturating_mul(4);
+                    if self.tiles.len() >= MAX_CACHED_TILES
+                        || self.tile_bytes.saturating_add(bytes) > MAX_CACHED_TILE_BYTES
+                    {
                         self.tiles.clear();
+                        self.tile_bytes = 0;
                     }
-                    self.tiles.insert(key, Rc::new(image));
+                    self.tile_bytes += bytes;
+                    if let Some(replaced) = self.tiles.insert(key, Rc::new(image)) {
+                        let (w, h) = replaced.size();
+                        self.tile_bytes -= (w.max(0) as usize)
+                            .saturating_mul(h.max(0) as usize)
+                            .saturating_mul(4);
+                    }
                 }
                 None => {
                     self.failed.insert(key, std::time::Instant::now());

@@ -238,7 +238,7 @@ fn render_png(
         |context| root.paint(context, Offset::ZERO),
     );
 
-    let (photos, decoded, cached, workers, wanted, viewing) = {
+    let (photos, decoded, cached, held_mb, workers, wanted, viewing) = {
         let model = model.borrow();
         // What the viewer is showing, if it is open: the name and the size the
         // full decode actually produced, which is the one thing that separates
@@ -259,6 +259,7 @@ fn render_png(
             model.photos.len(),
             model.thumbnails.decoded_total(),
             model.thumbnails.cached(),
+            model.thumbnails.cached_bytes() / (1024 * 1024),
             model.thumbnails.worker_count(),
             model.thumbnails.window().len(),
             viewing.unwrap_or_default(),
@@ -271,7 +272,8 @@ fn render_png(
             // alike in the PNG.
             println!(
                 "album: wrote {path} -- {photos} photographs, {wanted} wanted by \
-                 the window, {decoded} decoded on {workers} threads, {cached} held{viewing}"
+                 the window, {decoded} decoded on {workers} threads, \
+                 {cached} held ({held_mb} MB){viewing}"
             );
             0
         }
