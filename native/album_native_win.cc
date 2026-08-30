@@ -149,6 +149,7 @@ int32_t DecodeImage(const uint16_t* path,
   IWICBitmapFrameDecode* frame = nullptr;
   IWICBitmapSource* source = nullptr;  // embedded thumbnail, or the full frame
   IWICBitmapScaler* scaler = nullptr;
+  IWICBitmap* upright_from = nullptr;  // see the rotator below
   IWICBitmapFlipRotator* rotator = nullptr;
   IWICFormatConverter* converter = nullptr;
   uint8_t* buffer = nullptr;
@@ -220,7 +221,35 @@ int32_t DecodeImage(const uint16_t* path,
   }
 
   if (SUCCEEDED(hr) && orientation != 1) {
-    hr = factory->CreateBitmapFlipRotator(&rotator);
+    // Everything above, run once into memory before the turn.
+    //
+    // The rest of this pipeline is pull-based and streams: the format
+    // converter asks for the whole image once, the scaler asks the decoder for
+    // the bands it needs, and the file is read once. A flip-rotator does not
+    // stream, because it cannot -- the first line of a quarter-turned image is
+    // a column of the source, so producing it in order means asking for a
+    // sliver of every band there is. WIC answers each of those asks by running
+    // the source again from the top, and a source that ends in a JPEG decoder
+    // means decoding the file again. Once per output line.
+    //
+    // On this machine that is the difference between 260 ms and nine minutes
+    // for the same 26-megapixel photograph: the only thing separating the two
+    // is an EXIF orientation of 8 rather than 1. It is not a slow decode, it
+    // is the same decode some four thousand times, and while it ran the viewer
+    // showed a black screen and "opening" for as long as anyone waited.
+    //
+    // So the rotator is handed pixels rather than a pipeline. `CacheOnLoad`
+    // runs everything above exactly once into memory, which is what the rest
+    // of the pipeline was already going to do, and the rotator then reads a
+    // buffer it can address in any order it likes. The cost is one transient
+    // copy of the scaled image -- at most `max_edge` on its long side, freed
+    // before this function returns.
+    hr = factory->CreateBitmapFromSource(pipeline, WICBitmapCacheOnLoad,
+                                         &upright_from);
+    if (SUCCEEDED(hr)) {
+      pipeline = upright_from;
+      hr = factory->CreateBitmapFlipRotator(&rotator);
+    }
     if (SUCCEEDED(hr)) {
       hr = rotator->Initialize(pipeline, ExifToTransform(orientation));
     }
@@ -270,6 +299,9 @@ int32_t DecodeImage(const uint16_t* path,
   }
   if (rotator) {
     rotator->Release();
+  }
+  if (upright_from) {
+    upright_from->Release();
   }
   if (scaler) {
     scaler->Release();

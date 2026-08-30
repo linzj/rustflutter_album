@@ -109,6 +109,11 @@ pub enum PixelBuffer {
     /// What the portable decoder produced. There is nothing to adopt: `image`
     /// already allocated it with Rust's allocator, which is the one that has
     /// to free it.
+    ///
+    /// Nothing constructs this on Windows, where the decoder is WIC and the
+    /// variant below is the only one there is. It is still matched on, in
+    /// `Deref` and in `Drop`, so it is not `cfg`ed away with its constructor.
+    #[cfg_attr(windows, allow(dead_code))]
     Owned(Vec<u8>),
     /// What the Windows decoder produced, freed with `album_free` rather than
     /// by Rust -- which is the whole reason this is not a `Vec`.
