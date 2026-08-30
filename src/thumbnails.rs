@@ -505,7 +505,10 @@ mod tests {
             );
             thumbnails.bytes += each;
         }
-        assert!(thumbnails.cached() < CACHE_CAPACITY, "the count must not bind");
+        assert!(
+            thumbnails.cached() < CACHE_CAPACITY,
+            "the count must not bind"
+        );
         thumbnails.evict();
         assert!(
             thumbnails.cached_bytes() <= CACHE_CAPACITY_BYTES,
