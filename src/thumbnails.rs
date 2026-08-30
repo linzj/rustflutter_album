@@ -223,7 +223,10 @@ impl Thumbnails {
             match Image::from_pixels(&thumbnail.pixels, thumbnail.width, thumbnail.height) {
                 Some(image) => {
                     self.clock += 1;
-                    let entry = Entry { image: Rc::new(image), used: self.clock };
+                    let entry = Entry {
+                        image: Rc::new(image),
+                        used: self.clock,
+                    };
                     self.cache.insert(decoded.path, entry);
                 }
                 None => {
@@ -309,7 +312,9 @@ impl Drop for Thumbnails {
 fn run_worker(queue: &Queue, results: &mpsc::Sender<Decoded>) {
     loop {
         let job = {
-            let Ok(mut guard) = queue.jobs.lock() else { return };
+            let Ok(mut guard) = queue.jobs.lock() else {
+                return;
+            };
             loop {
                 if guard.1 {
                     return;
@@ -317,13 +322,21 @@ fn run_worker(queue: &Queue, results: &mpsc::Sender<Decoded>) {
                 if let Some(job) = guard.0.pop_front() {
                     break job;
                 }
-                let Ok(next) = queue.ready.wait(guard) else { return };
+                let Ok(next) = queue.ready.wait(guard) else {
+                    return;
+                };
                 guard = next;
             }
         };
 
         let thumbnail = native::decode_thumbnail(&job.path, TARGET_WIDTH);
-        if results.send(Decoded { path: job.path, thumbnail }).is_err() {
+        if results
+            .send(Decoded {
+                path: job.path,
+                thumbnail,
+            })
+            .is_err()
+        {
             return; // the pipeline went away
         }
     }
@@ -379,7 +392,10 @@ mod tests {
         assert_eq!(thumbnails.failed.len(), 1, "the failure was not remembered");
 
         thumbnails.set_window(paths(&["broken.jpg"]));
-        assert!(thumbnails.pending.is_empty(), "a known-bad file was queued again");
+        assert!(
+            thumbnails.pending.is_empty(),
+            "a known-bad file was queued again"
+        );
         assert!(!thumbnails.is_busy());
     }
 
@@ -393,7 +409,10 @@ mod tests {
             let image = Image::from_pixels(&[0u8; 4], 1, 1).expect("the stubbed engine allocates");
             thumbnails.cache.insert(
                 PathBuf::from(format!("{index}.jpg")),
-                Entry { image: Rc::new(image), used: thumbnails.clock },
+                Entry {
+                    image: Rc::new(image),
+                    used: thumbnails.clock,
+                },
             );
         }
         thumbnails.evict();

@@ -19,8 +19,8 @@ fn main() {
         return;
     }
 
-    let engine = std::env::var("RUSTFLUTTER_ENGINE_OUT")
-        .unwrap_or_else(|_| DEFAULT_ENGINE_OUT.to_string());
+    let engine =
+        std::env::var("RUSTFLUTTER_ENGINE_OUT").unwrap_or_else(|_| DEFAULT_ENGINE_OUT.to_string());
     let engine = PathBuf::from(engine);
 
     let archive = engine.join("obj/flutter/rust/rustflutter_engine.lib");
@@ -48,12 +48,41 @@ fn main() {
     // What the engine's own link line asks for. Rust's standard library brings
     // the first few; the rest are Skia, ANGLE, DirectWrite and the shell.
     for lib in [
-        "advapi32", "bcrypt", "ntdll", "userenv", "ws2_32", "comdlg32",
-        "delayimp", "dnsapi", "iphlpapi", "msimg32", "odbc32", "odbccp32",
-        "ole32", "oleaut32", "psapi", "shell32", "shlwapi", "Rpcrt4", "uuid",
-        "version", "wininet", "winmm", "winspool", "gdi32", "user32",
-        "FontSub", "Usp10", "OpenGL32", "dwmapi", "synchronization",
-        "setupapi", "dxgi", "dxguid", "windowscodecs", "imm32",
+        "advapi32",
+        "bcrypt",
+        "ntdll",
+        "userenv",
+        "ws2_32",
+        "comdlg32",
+        "delayimp",
+        "dnsapi",
+        "iphlpapi",
+        "msimg32",
+        "odbc32",
+        "odbccp32",
+        "ole32",
+        "oleaut32",
+        "psapi",
+        "shell32",
+        "shlwapi",
+        "Rpcrt4",
+        "uuid",
+        "version",
+        "wininet",
+        "winmm",
+        "winspool",
+        "gdi32",
+        "user32",
+        "FontSub",
+        "Usp10",
+        "OpenGL32",
+        "dwmapi",
+        "synchronization",
+        "setupapi",
+        "dxgi",
+        "dxguid",
+        "windowscodecs",
+        "imm32",
         // What a screen reader reads the window through.
         "uiautomationcore",
     ] {
@@ -140,7 +169,8 @@ fn ndk_runtime_dir() -> Option<PathBuf> {
         "i686" => "i386",
         other => other,
     };
-    let clang = std::fs::read_dir(toolchain.join("lib/clang")).ok()?
+    let clang = std::fs::read_dir(toolchain.join("lib/clang"))
+        .ok()?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .next()?;
@@ -173,8 +203,12 @@ fn build_native() {
 /// OUT_DIR is `<target>/<profile>/build/<crate>-<hash>/out`, so the executable's
 /// directory is four levels up. Cargo exposes no direct variable for it.
 fn copy_icu(engine: &Path) {
-    let Ok(out) = std::env::var("OUT_DIR") else { return };
-    let Some(exe_dir) = Path::new(&out).ancestors().nth(3) else { return };
+    let Ok(out) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    let Some(exe_dir) = Path::new(&out).ancestors().nth(3) else {
+        return;
+    };
     let source = engine.join("icudtl.dat");
     let destination = exe_dir.join("icudtl.dat");
     if source.exists() {

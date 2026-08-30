@@ -91,7 +91,12 @@ impl GridMetrics {
         } else {
             rows as f32 * CELL_HEIGHT + (rows - 1) as f32 * SPACING + SPACING * 2.0
         };
-        GridMetrics { columns, cell_width, rows, content_height }
+        GridMetrics {
+            columns,
+            cell_width,
+            rows,
+            content_height,
+        }
     }
 
     /// How far the grid can scroll before it runs out. Zero when it all fits,
@@ -203,9 +208,9 @@ pub fn build(
             // Cover crops to fill, which is what makes a grid of mixed
             // portrait and landscape photographs read as a grid. The clip is
             // what keeps the cropped edges inside the cell.
-            Some(image) => {
-                boxed(RenderClipRect::new(RenderImage::new(image).with_fit(BoxFit::Cover)))
-            }
+            Some(image) => boxed(RenderClipRect::new(
+                RenderImage::new(image).with_fit(BoxFit::Cover),
+            )),
             // The same flat card the original showed while decoding. Drawing
             // something rather than nothing is what keeps the grid's shape
             // visible while you scroll ahead of the decoders.
@@ -236,15 +241,18 @@ mod tests {
     fn columns_divide_the_width_exactly() {
         let metrics = GridMetrics::new(800.0, 100);
         let usable = 800.0 - SPACING * 2.0;
-        let spanned = metrics.cell_width * metrics.columns as f32
-            + SPACING * (metrics.columns - 1) as f32;
+        let spanned =
+            metrics.cell_width * metrics.columns as f32 + SPACING * (metrics.columns - 1) as f32;
         assert!(
             (spanned - usable).abs() < 0.01,
             "{} columns of {} left a gap",
             metrics.columns,
             metrics.cell_width
         );
-        assert!(metrics.cell_width <= MAX_CELL, "cells wider than the maximum");
+        assert!(
+            metrics.cell_width <= MAX_CELL,
+            "cells wider than the maximum"
+        );
     }
 
     #[test]
@@ -285,7 +293,10 @@ mod tests {
 
         let scrolled = metrics.visible_rows(10_000.0, 600.0);
         assert!(scrolled.start > 80, "the window did not move: {scrolled:?}");
-        assert!(scrolled.end - scrolled.start <= 7, "the window grew: {scrolled:?}");
+        assert!(
+            scrolled.end - scrolled.start <= 7,
+            "the window grew: {scrolled:?}"
+        );
     }
 
     #[test]
@@ -294,7 +305,11 @@ mod tests {
         let huge = GridMetrics::new(800.0, 500_000);
         let a = small.visible_rows(0.0, 900.0);
         let b = huge.visible_rows(0.0, 900.0);
-        assert_eq!(a.end - a.start, b.end - b.start, "the window followed the album's size");
+        assert_eq!(
+            a.end - a.start,
+            b.end - b.start,
+            "the window followed the album's size"
+        );
     }
 
     #[test]
@@ -302,7 +317,11 @@ mod tests {
         let metrics = GridMetrics::new(800.0, 1000);
         let end = metrics.max_scroll(600.0);
         let rows = metrics.visible_rows(end, 600.0);
-        assert!(rows.end <= metrics.rows, "{rows:?} runs past {} rows", metrics.rows);
+        assert!(
+            rows.end <= metrics.rows,
+            "{rows:?} runs past {} rows",
+            metrics.rows
+        );
     }
 
     #[test]
@@ -346,8 +365,15 @@ mod tests {
         // The inset above the first row, and the seam between the first two
         // columns: both are grid, neither is a photograph.
         assert_eq!(metrics.index_at(60.0, 0.5, 0.0, 100), None);
-        assert_eq!(metrics.index_at(metrics.cell_width + SPACING * 1.5, 60.0, 0.0, 100), None);
-        assert_eq!(metrics.index_at(0.5, 60.0, 0.0, 100), None, "the left inset");
+        assert_eq!(
+            metrics.index_at(metrics.cell_width + SPACING * 1.5, 60.0, 0.0, 100),
+            None
+        );
+        assert_eq!(
+            metrics.index_at(0.5, 60.0, 0.0, 100),
+            None,
+            "the left inset"
+        );
     }
 
     #[test]
@@ -359,7 +385,10 @@ mod tests {
         let beyond = x + metrics.cell_width + SPACING + metrics.cell_width / 2.0;
         assert_eq!(metrics.index_at(beyond, y + 60.0, 0.0, 10), None);
         // And below every row there is.
-        assert_eq!(metrics.index_at(60.0, metrics.content_height + 40.0, 0.0, 10), None);
+        assert_eq!(
+            metrics.index_at(60.0, metrics.content_height + 40.0, 0.0, 10),
+            None
+        );
     }
 
     #[test]
@@ -367,9 +396,15 @@ mod tests {
         let metrics = GridMetrics::new(800.0, 100);
         let (x0, y0) = metrics.position(0);
         let (x1, y1) = metrics.position(1);
-        assert!(x1 > x0 && (y1 - y0).abs() < f32::EPSILON, "the second cell is not beside the first");
+        assert!(
+            x1 > x0 && (y1 - y0).abs() < f32::EPSILON,
+            "the second cell is not beside the first"
+        );
 
         let (_, y_next_row) = metrics.position(metrics.columns);
-        assert!((y_next_row - y0 - CELL_HEIGHT - SPACING).abs() < 0.01, "row stride is wrong");
+        assert!(
+            (y_next_row - y0 - CELL_HEIGHT - SPACING).abs() < 0.01,
+            "row stride is wrong"
+        );
     }
 }

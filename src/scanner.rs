@@ -38,7 +38,9 @@ pub fn is_image(path: &Path) -> bool {
     let Some(extension) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    IMAGE_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known))
+    IMAGE_EXTENSIONS
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
 }
 
 /// A scan in progress. Dropping it, or starting another, abandons the walk.
@@ -80,7 +82,10 @@ pub struct Scanner {
 
 impl Scanner {
     pub fn new() -> Scanner {
-        Scanner { live: Arc::new(AtomicU64::new(0)), next: 0 }
+        Scanner {
+            live: Arc::new(AtomicU64::new(0)),
+            next: 0,
+        }
     }
 
     /// Begins walking `root`, cancelling whatever was running.
@@ -108,7 +113,6 @@ impl Scanner {
             finished: spawned.is_err(),
         }
     }
-
 }
 
 impl Default for Scanner {
@@ -124,12 +128,7 @@ impl Default for Scanner {
 /// unreadable directory has to skip rather than abort -- the original passed
 /// `IgnoreInaccessible` to the same end. One `System Volume Information` in the
 /// root should not empty the album.
-fn walk(
-    root: &Path,
-    sender: &mpsc::Sender<Vec<PathBuf>>,
-    live: &AtomicU64,
-    generation: u64,
-) {
+fn walk(root: &Path, sender: &mpsc::Sender<Vec<PathBuf>>, live: &AtomicU64, generation: u64) {
     let mut batch: Vec<PathBuf> = Vec::with_capacity(BATCH);
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
 
@@ -145,7 +144,9 @@ fn walk(
             // One stat per entry, from the directory read where the platform
             // already has the answer -- `file_type` on a DirEntry does not go
             // back to the filesystem on Windows.
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_symlink() {
                 continue; // not followed: a link to an ancestor is a loop
             }

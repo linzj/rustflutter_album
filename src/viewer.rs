@@ -160,7 +160,10 @@ impl Viewer {
 
     /// The open photograph's file name, for the caption.
     pub fn name(&self) -> Option<&str> {
-        self.path.as_deref().and_then(Path::file_name).and_then(|name| name.to_str())
+        self.path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
     }
 
     /// Opens `path`, replacing whatever was open.
@@ -231,7 +234,9 @@ impl Viewer {
     /// buttons do: at the last photograph Next does nothing rather than
     /// silently returning to the first.
     pub fn step(&mut self, delta: isize, photos: &[PathBuf]) -> bool {
-        let Some(current) = self.index else { return false };
+        let Some(current) = self.index else {
+            return false;
+        };
         let wanted = current as isize + delta;
         if wanted < 0 || wanted as usize >= photos.len() {
             return false;
@@ -246,7 +251,9 @@ impl Viewer {
 
     /// Collects a finished decode. Returns whether anything changed.
     pub fn pump(&mut self) -> bool {
-        let Some(receiver) = &self.loading else { return false };
+        let Some(receiver) = &self.loading else {
+            return false;
+        };
         let decoded = match receiver.try_recv() {
             Ok(decoded) => decoded,
             Err(mpsc::TryRecvError::Empty) => return false,
@@ -290,7 +297,9 @@ impl Viewer {
     /// and is what the original does: a thumbnail-sized file fills the viewer
     /// rather than sitting in the middle of a black screen.
     pub fn fit_zoom(&self, view: Size) -> f32 {
-        let Some(natural) = self.natural() else { return 1.0 };
+        let Some(natural) = self.natural() else {
+            return 1.0;
+        };
         if view.width <= 0.0 || view.height <= 0.0 {
             return 1.0;
         }
@@ -348,7 +357,9 @@ impl Viewer {
     }
 
     fn center(&mut self, view: Size) {
-        let Some(natural) = self.natural() else { return };
+        let Some(natural) = self.natural() else {
+            return;
+        };
         self.offset = Offset::new(
             (view.width - natural.width * self.zoom) / 2.0,
             (view.height - natural.height * self.zoom) / 2.0,
@@ -398,7 +409,11 @@ impl Viewer {
         }
         // Positive dy means the content moves up -- the reader going down the
         // page -- which in a viewer is zooming out.
-        let factor = if scroll_dy < 0.0 { ZOOM_PER_NOTCH } else { 1.0 / ZOOM_PER_NOTCH };
+        let factor = if scroll_dy < 0.0 {
+            ZOOM_PER_NOTCH
+        } else {
+            1.0 / ZOOM_PER_NOTCH
+        };
         self.zoom_by(factor, at, view);
     }
 
@@ -501,8 +516,8 @@ impl Default for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
     use super::*;
+    use std::time::{Duration, Instant};
 
     /// A viewer holding a photograph of a known size, without a decoder.
     ///
@@ -550,7 +565,11 @@ mod tests {
     fn a_small_photograph_is_blown_up_rather_than_left_in_a_corner() {
         let mut viewer = viewer_of(100, 100);
         viewer.fit_if_needed(view());
-        assert!(viewer.zoom > 1.0, "a 100px image was not enlarged: {}", viewer.zoom);
+        assert!(
+            viewer.zoom > 1.0,
+            "a 100px image was not enlarged: {}",
+            viewer.zoom
+        );
         let (_, size) = viewer.destination().expect("an image is open");
         assert!((size.height - 800.0).abs() < 0.01, "{size:?}");
     }
@@ -563,14 +582,25 @@ mod tests {
 
         // Wider: 2000/4000.
         viewer.fit_if_needed(Size::new(2000.0, 1600.0));
-        assert!((viewer.zoom - 0.5).abs() < 1e-6, "did not grow: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - 0.5).abs() < 1e-6,
+            "did not grow: {}",
+            viewer.zoom
+        );
         let (offset, size) = viewer.destination().expect("an image is open");
         assert!((size.width - 2000.0).abs() < 0.01, "{size:?}");
-        assert!((offset.dy - 300.0).abs() < 0.01, "not recentred: {offset:?}");
+        assert!(
+            (offset.dy - 300.0).abs() < 0.01,
+            "not recentred: {offset:?}"
+        );
 
         // Narrower, which the original gets wrong: 500/4000.
         viewer.fit_if_needed(Size::new(500.0, 400.0));
-        assert!((viewer.zoom - 0.125).abs() < 1e-6, "did not shrink: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - 0.125).abs() < 1e-6,
+            "did not shrink: {}",
+            viewer.zoom
+        );
         let (_, size) = viewer.destination().expect("an image is open");
         assert!(size.width <= 500.01, "spilled past the window: {size:?}");
     }
@@ -584,13 +614,21 @@ mod tests {
         let before = viewer.offset;
 
         viewer.fit_if_needed(Size::new(1400.0, 900.0));
-        assert!((viewer.zoom - 1.0).abs() < 1e-6, "the resize refitted: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - 1.0).abs() < 1e-6,
+            "the resize refitted: {}",
+            viewer.zoom
+        );
         assert_eq!(viewer.offset, before, "the resize moved the photograph");
 
         // ...and it is still measured against the window it can now see, so
         // returning to the fit is judged against 1400x900 rather than 1000x800.
         viewer.toggle_zoom(Offset::new(700.0, 450.0), Size::new(1400.0, 900.0));
-        assert!((viewer.zoom - 0.35).abs() < 1e-6, "not fitted to the new window: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - 0.35).abs() < 1e-6,
+            "not fitted to the new window: {}",
+            viewer.zoom
+        );
     }
 
     #[test]
@@ -616,7 +654,11 @@ mod tests {
         );
 
         viewer.zoom_notch(-100.0, cursor, view());
-        assert!(viewer.zoom > 0.25, "the wheel did not zoom in: {}", viewer.zoom);
+        assert!(
+            viewer.zoom > 0.25,
+            "the wheel did not zoom in: {}",
+            viewer.zoom
+        );
 
         let after = Offset::new(
             (cursor.dx - viewer.offset.dx) / viewer.zoom,
@@ -666,7 +708,11 @@ mod tests {
         assert!((viewer.zoom - 1.0).abs() < 1e-6, "not 1:1: {}", viewer.zoom);
 
         viewer.toggle_zoom(Offset::new(500.0, 400.0), view());
-        assert!((viewer.zoom - fit).abs() < 1e-6, "not back to fitted: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - fit).abs() < 1e-6,
+            "not back to fitted: {}",
+            viewer.zoom
+        );
     }
 
     #[test]
@@ -677,16 +723,28 @@ mod tests {
 
         viewer.begin_pinch();
         viewer.pinch(2.0, Offset::new(500.0, 400.0), view());
-        assert!((viewer.zoom - fit * 2.0).abs() < 1e-4, "not doubled: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - fit * 2.0).abs() < 1e-4,
+            "not doubled: {}",
+            viewer.zoom
+        );
 
         // The same gesture reporting the same scale again must not compound
         // it: the fingers have not moved since the last event.
         viewer.pinch(2.0, Offset::new(500.0, 400.0), view());
-        assert!((viewer.zoom - fit * 2.0).abs() < 1e-4, "compounded: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - fit * 2.0).abs() < 1e-4,
+            "compounded: {}",
+            viewer.zoom
+        );
 
         // Fingers back where they started, and so is the zoom.
         viewer.pinch(1.0, Offset::new(500.0, 400.0), view());
-        assert!((viewer.zoom - fit).abs() < 1e-4, "not back: {}", viewer.zoom);
+        assert!(
+            (viewer.zoom - fit).abs() < 1e-4,
+            "not back: {}",
+            viewer.zoom
+        );
     }
 
     #[test]
@@ -703,7 +761,10 @@ mod tests {
 
         let (after, size_after) = viewer.destination().expect("still open");
         let moved = after.dx + fraction * size_after.width;
-        assert!((moved - focal.dx).abs() < 0.5, "the point under the fingers slid to {moved}");
+        assert!(
+            (moved - focal.dx).abs() < 0.5,
+            "the point under the fingers slid to {moved}"
+        );
     }
 
     #[test]
@@ -722,12 +783,16 @@ mod tests {
 
     #[test]
     fn stepping_stops_at_both_ends() {
-        let photos: Vec<PathBuf> =
-            (0..3).map(|index| PathBuf::from(format!("{index}.jpg"))).collect();
+        let photos: Vec<PathBuf> = (0..3)
+            .map(|index| PathBuf::from(format!("{index}.jpg")))
+            .collect();
 
         let mut viewer = Viewer::new();
         viewer.open(0, photos[0].clone());
-        assert!(!viewer.step(-1, &photos), "stepped before the first photograph");
+        assert!(
+            !viewer.step(-1, &photos),
+            "stepped before the first photograph"
+        );
         assert!(viewer.step(1, &photos));
         assert_eq!(viewer.index(), Some(1));
 
@@ -762,7 +827,10 @@ mod tests {
         assert!(viewer.image().is_some());
 
         viewer.open(1, PathBuf::from("next.jpg"));
-        assert!(viewer.image().is_none(), "the previous picture survived the open");
+        assert!(
+            viewer.image().is_none(),
+            "the previous picture survived the open"
+        );
         assert_eq!(viewer.index(), Some(1));
 
         viewer.close();

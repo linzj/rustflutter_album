@@ -69,11 +69,7 @@ mod stubs {
         unsafe { no_decoder(out_pixels, out_w, out_h) }
     }
 
-    unsafe fn no_decoder(
-        out_pixels: *mut *mut u8,
-        out_w: *mut i32,
-        out_h: *mut i32,
-    ) -> i32 {
+    unsafe fn no_decoder(out_pixels: *mut *mut u8, out_w: *mut i32, out_h: *mut i32) -> i32 {
         unsafe {
             *out_pixels = std::ptr::null_mut();
             *out_w = 0;
@@ -121,7 +117,13 @@ pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Pix
     let mut height: i32 = 0;
 
     let status = unsafe {
-        album_decode_thumbnail(wide.as_ptr(), target_width, &mut pixels, &mut width, &mut height)
+        album_decode_thumbnail(
+            wide.as_ptr(),
+            target_width,
+            &mut pixels,
+            &mut width,
+            &mut height,
+        )
     };
     collect(status, pixels, width, height)
 }
@@ -145,8 +147,15 @@ pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
     let mut width: i32 = 0;
     let mut height: i32 = 0;
 
-    let status =
-        unsafe { album_decode_full(wide.as_ptr(), max_edge, &mut pixels, &mut width, &mut height) };
+    let status = unsafe {
+        album_decode_full(
+            wide.as_ptr(),
+            max_edge,
+            &mut pixels,
+            &mut width,
+            &mut height,
+        )
+    };
     collect(status, pixels, width, height)
 }
 
@@ -174,7 +183,11 @@ fn collect(status: i32, pixels: *mut u8, width: i32, height: i32) -> Option<Pixe
     let copied = unsafe { std::slice::from_raw_parts(pixels, length) }.to_vec();
     unsafe { album_free(pixels) };
 
-    Some(Pixels { pixels: copied, width, height })
+    Some(Pixels {
+        pixels: copied,
+        width,
+        height,
+    })
 }
 
 /// Shows the system folder picker and returns what was chosen, or None if the
@@ -209,12 +222,18 @@ fn to_utf16(path: &std::path::Path) -> Vec<u16> {
     // encode_wide rather than going through str: a Windows path is UTF-16 to
     // begin with, and a name that is not valid Unicode -- which the filesystem
     // permits -- survives this and would not survive a lossy String.
-    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 #[cfg(all(not(windows), test))]
 fn to_utf16(path: &std::path::Path) -> Vec<u16> {
-    path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
+    path.to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// The decoder for platforms with no system codec to reach.
@@ -242,7 +261,10 @@ mod portable {
     /// The same contract as the Windows decoder: premultiplied RGBA, tightly
     /// packed, or None for anything that is not an image this build can read.
     pub fn decode(path: &Path, max_edge: i32) -> Option<Pixels> {
-        let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
         let decoded = reader.decode().ok()?;
 
         let (width, height) = (decoded.width(), decoded.height());
@@ -336,7 +358,9 @@ mod portable {
             // Readable, not merely present: a directory that exists and cannot
             // be listed is worse than one that is not there, because the album
             // opens on it and shows nothing.
-            std::fs::read_dir(path).map(|mut entries| entries.next().is_some()).unwrap_or(false)
+            std::fs::read_dir(path)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
         })
     }
 }
