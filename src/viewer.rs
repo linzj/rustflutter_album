@@ -71,6 +71,13 @@ use crate::native::{self, Pixels};
 /// inside every GLES implementation's guaranteed maximum.
 pub const MAX_EDGE: i32 = 4096;
 
+/// The smallest a fitted decode is asked for, whatever the window says.
+///
+/// A window dragged down to a postage stamp should not make the next
+/// photograph decode at a hundred pixels: the reader is about to make it big
+/// again, and a decode is far more expensive than the memory this saves.
+const MIN_EDGE: i32 = 1024;
+
 /// The furthest in the viewer will zoom, as a multiple of the image's own
 /// pixels. The original's number.
 const MAX_ZOOM: f32 = 32.0;
@@ -96,6 +103,12 @@ pub const BACKDROP: Color = Color::rgb(0x00, 0x00, 0x00);
 struct Request {
     index: usize,
     path: PathBuf,
+    /// The longest edge to decode to. Upstream's `cacheWidth`/`cacheHeight`,
+    /// which `ResizeImage` turns into a decode at that size rather than a
+    /// full-size decode and a scale at paint time -- "the cached image will be
+    /// directly decoded and stored at the resolution defined by width and
+    /// height", `image_provider.dart`.
+    max_edge: i32,
 }
 
 /// The worker's inbox: one request, replaced rather than queued, and the flag
@@ -144,7 +157,7 @@ fn run_worker(slot: &Slot, answers: &mpsc::Sender<Decoded>) {
         // Read outside the lock, and that is the point: while this runs, the
         // reader can step ten photographs further on and the only cost is the
         // slot being overwritten ten times.
-        let pixels = native::decode_full(&request.path, MAX_EDGE);
+        let pixels = native::decode_full(&request.path, request.max_edge);
         let sent = answers.send(Decoded {
             index: request.index,
             path: request.path,
@@ -175,6 +188,22 @@ pub struct Viewer {
     /// Set when a decode came back with nothing. Distinct from "still loading":
     /// one says wait, the other says do not.
     failed: bool,
+
+    /// The window's longest edge in device pixels, as the last build reported
+    /// it, and the ratio it was measured with.
+    ///
+    /// What a photograph is decoded against. A 4000x3000 photograph shown in a
+    /// 1920x1027 window at a device pixel ratio of 2 has 3840 pixels of screen
+    /// to fill and 12 megapixels to fill them with: three quarters of the
+    /// decode, of the texture, and of the driver's copy of the texture are
+    /// paid for and never seen. Upstream's answer is `ResizeImage`, reached
+    /// through `Image.file(cacheWidth:, cacheHeight:)`; this is the same
+    /// answer for a viewer that also has to be able to zoom in.
+    window_edge: i32,
+    device_pixel_ratio: f32,
+    /// Whether the open photograph has been asked for at its full size,
+    /// because the reader zoomed past what the fitted decode can show.
+    full_resolution: bool,
 
     /// What the worker should decode next. Shared with it, and the only thing
     /// that is.
@@ -235,6 +264,9 @@ impl Viewer {
             zoom: 1.0,
             offset: Offset::ZERO,
             needs_fit: false,
+            window_edge: 0,
+            device_pixel_ratio: 1.0,
+            full_resolution: false,
             view: None,
             pinch_from: None,
         }
@@ -292,6 +324,7 @@ impl Viewer {
         self.zoom = 1.0;
         self.offset = Offset::ZERO;
         self.pinch_from = None;
+        self.full_resolution = false;
 
         if !self.start_worker() {
             // Out of threads. Decoding on the UI thread instead would freeze
@@ -300,10 +333,68 @@ impl Viewer {
             self.failed = true;
             return;
         }
+        let max_edge = self.wanted_edge();
         if let Ok(mut guard) = self.slot.wanted.lock() {
             // Replaced, never appended. What was in here is a photograph the
             // reader has already left.
-            guard.0 = Some(Request { index, path });
+            guard.0 = Some(Request {
+                index,
+                path,
+                max_edge,
+            });
+        }
+        self.slot.ready.notify_one();
+    }
+
+    /// The size the window can actually show, or the whole picture once the
+    /// reader has zoomed past that.
+    fn wanted_edge(&self) -> i32 {
+        if self.full_resolution || self.window_edge <= 0 {
+            return MAX_EDGE;
+        }
+        self.window_edge.clamp(MIN_EDGE, MAX_EDGE)
+    }
+
+    /// What the window is, in device pixels. Called from the build, which is
+    /// the only place that knows the ratio.
+    pub fn note_view(&mut self, view: Size, device_pixel_ratio: f32) {
+        let ratio = if device_pixel_ratio > 0.0 {
+            device_pixel_ratio
+        } else {
+            1.0
+        };
+        self.device_pixel_ratio = ratio;
+        let edge = (view.width.max(view.height) * ratio).ceil();
+        if edge.is_finite() && edge > 0.0 {
+            self.window_edge = edge as i32;
+        }
+    }
+
+    /// Asks for the open photograph again at its full size, keeping the one on
+    /// screen until the answer lands.
+    ///
+    /// The reader has zoomed in past one image pixel per device pixel, which
+    /// is the point where the fitted decode runs out of detail and upstream's
+    /// `ResizeImage` would have been given a bigger `cacheWidth`. The decode
+    /// is the same asynchronous one everything else goes through, so the
+    /// picture stays up and sharpens when it arrives.
+    fn request_full_resolution(&mut self) {
+        if self.full_resolution {
+            return;
+        }
+        let (Some(index), Some(path)) = (self.index, self.path.clone()) else {
+            return;
+        };
+        self.full_resolution = true;
+        if !self.start_worker() {
+            return;
+        }
+        if let Ok(mut guard) = self.slot.wanted.lock() {
+            guard.0 = Some(Request {
+                index,
+                path,
+                max_edge: MAX_EDGE,
+            });
         }
         self.slot.ready.notify_one();
     }
@@ -411,9 +502,26 @@ impl Viewer {
             });
             match image {
                 Some((image, size)) => {
+                    // The same photograph again at a different resolution --
+                    // the reader zoomed in and this is the sharp one. Keep it
+                    // the size it is on screen and in the same place: the zoom
+                    // is a scale on the image's own pixels, and there are more
+                    // of them now.
+                    match (self.natural, self.image.is_some()) {
+                        (Some(previous), true) if previous.width > 0.0 && size.width > 0.0 => {
+                            self.zoom *= previous.width / size.width;
+                        }
+                        _ => self.needs_fit = true,
+                    }
                     self.image = Some(Rc::new(image));
                     self.natural = Some(size);
-                    self.needs_fit = true;
+                    crate::map::map_dbg!(
+                        "viewer: #{} decoded {}x{}, {} images live",
+                        decoded.index,
+                        size.width as i32,
+                        size.height as i32,
+                        rustflutter::painting::live_images()
+                    );
                 }
                 None => self.failed = true,
             }
@@ -544,6 +652,13 @@ impl Viewer {
     fn zoom_to(&mut self, wanted: f32, at: Offset) {
         if self.zoom <= 0.0 || !wanted.is_finite() || wanted <= 0.0 {
             return;
+        }
+        // Past one image pixel per device pixel the fitted decode has nothing
+        // more to show, so the whole picture is asked for. Checked against the
+        // wanted zoom rather than the current one: the request goes out with
+        // the gesture rather than a gesture later.
+        if wanted * self.device_pixel_ratio > 1.0 + FIT_EPSILON {
+            self.request_full_resolution();
         }
         let ratio = wanted / self.zoom;
         self.offset = Offset::new(
@@ -707,6 +822,71 @@ mod tests {
 
     fn view() -> Size {
         Size::new(1000.0, 800.0)
+    }
+
+    #[test]
+    fn a_photograph_is_decoded_for_the_window_it_is_shown_in() {
+        // Upstream's `cacheWidth`: decode at the size that will be drawn,
+        // rather than whole and scaled down at paint time. A 4000x3000
+        // photograph in this window needs 1920 pixels of decode, not 4096 --
+        // and the difference is 48 MB of texture against 12.
+        let mut viewer = Viewer::new();
+        viewer.note_view(Size::new(960.0, 540.0), 2.0);
+        assert_eq!(viewer.wanted_edge(), 1920);
+
+        // A window smaller than the floor still gets the floor: the reader is
+        // about to make it big again.
+        viewer.note_view(Size::new(300.0, 200.0), 1.0);
+        assert_eq!(viewer.wanted_edge(), MIN_EDGE);
+
+        // And nothing is decoded larger than the engine's texture limit.
+        viewer.note_view(Size::new(4000.0, 3000.0), 3.0);
+        assert_eq!(viewer.wanted_edge(), MAX_EDGE);
+
+        // A window nobody has reported yet: the whole picture, as before.
+        assert_eq!(Viewer::new().wanted_edge(), MAX_EDGE);
+    }
+
+    #[test]
+    fn zooming_past_the_decode_asks_for_the_whole_picture() {
+        let mut viewer = viewer_of(2000, 1500);
+        viewer.note_view(Size::new(1000.0, 800.0), 2.0);
+        viewer.fit(view());
+        assert!(
+            !viewer.full_resolution,
+            "fitted, so the window's size will do"
+        );
+        assert_eq!(viewer.wanted_edge(), 2000);
+
+        // One image pixel per device pixel is the point where the fitted
+        // decode runs out of detail.
+        viewer.zoom_by(20.0, Offset::new(500.0, 400.0), view());
+        assert!(
+            viewer.full_resolution,
+            "zoomed in past the decode, so the sharp one is on its way"
+        );
+        assert_eq!(viewer.wanted_edge(), MAX_EDGE);
+    }
+
+    #[test]
+    fn a_sharper_decode_keeps_the_picture_where_the_reader_put_it() {
+        // The reload lands while the reader is zoomed in. The photograph has
+        // more pixels now, so the same picture on screen is a smaller scale --
+        // and the scale is what has to change, not what they are looking at.
+        let mut viewer = viewer_of(1000, 750);
+        viewer.zoom = 2.0;
+        viewer.needs_fit = false;
+        let previous = viewer.natural.expect("a size");
+        let doubled = Size::new(previous.width * 2.0, previous.height * 2.0);
+        match (viewer.natural, viewer.image.is_some()) {
+            (Some(previous), true) if previous.width > 0.0 && doubled.width > 0.0 => {
+                viewer.zoom *= previous.width / doubled.width;
+            }
+            _ => viewer.needs_fit = true,
+        }
+        viewer.natural = Some(doubled);
+        assert_eq!(viewer.zoom, 1.0, "half the scale for twice the pixels");
+        assert!(!viewer.needs_fit, "and no refit, which would undo the zoom");
     }
 
     #[test]

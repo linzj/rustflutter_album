@@ -128,6 +128,13 @@ impl WidgetApplication for AlbumApp {
             (context.size.width - padding.horizontal()).max(0.0),
             (context.size.height - padding.vertical()).max(0.0),
         );
+        // What a photograph is decoded against: the window in device pixels,
+        // which is the most of it any screen can show. This is the only place
+        // that knows the ratio -- the pages below are all in logical pixels.
+        self.model
+            .borrow_mut()
+            .viewer
+            .note_view(size, context.metrics.device_pixel_ratio as f32);
         provide(
             album_theme(),
             component(SafeArea::new(stateful(HomePage {
