@@ -91,10 +91,70 @@ use stubs::{album_decode_full, album_decode_thumbnail, album_free, album_pick_fo
 /// A decoded image: tightly packed premultiplied RGBA, ready to hand to
 /// `Image::from_pixels` without touching a byte of it.
 pub struct Pixels {
-    pub pixels: Vec<u8>,
+    pub pixels: PixelBuffer,
     pub width: i32,
     pub height: i32,
 }
+
+/// The bytes themselves, and who has to free them.
+///
+/// Two variants because there are two decoders and they allocate differently.
+/// The Windows one hands back a buffer it got from `malloc`, and this adopts it
+/// where it used to be copied out into a `Vec`. That copy was not free: a
+/// full-size frame is tens of megabytes, so it was a second allocation of the
+/// same size, live at the same time, and then returned to a heap that keeps
+/// large blocks rather than giving them back to the system. Adopting costs an
+/// `unsafe` block and a `Drop`; copying cost 48 MiB a photograph.
+pub enum PixelBuffer {
+    /// What the portable decoder produced. There is nothing to adopt: `image`
+    /// already allocated it with Rust's allocator, which is the one that has
+    /// to free it.
+    Owned(Vec<u8>),
+    /// What the Windows decoder produced, freed with `album_free` rather than
+    /// by Rust -- which is the whole reason this is not a `Vec`.
+    #[cfg(any(windows, test))]
+    Native {
+        pixels: std::ptr::NonNull<u8>,
+        length: usize,
+    },
+}
+
+impl std::ops::Deref for PixelBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            PixelBuffer::Owned(bytes) => bytes,
+            #[cfg(any(windows, test))]
+            // SAFETY: `collect` is the only thing that builds this variant and
+            // it takes the length from the dimensions the decoder reported for
+            // the buffer it returned alongside them. Nothing hands the pointer
+            // out, so the only way to reach these bytes is through here, for as
+            // long as `self` is borrowed.
+            PixelBuffer::Native { pixels, length } => unsafe {
+                std::slice::from_raw_parts(pixels.as_ptr(), *length)
+            },
+        }
+    }
+}
+
+impl Drop for PixelBuffer {
+    fn drop(&mut self) {
+        #[cfg(any(windows, test))]
+        if let PixelBuffer::Native { pixels, .. } = self {
+            // SAFETY: the decoder's buffer, freed once -- `Drop` runs once and
+            // nothing else calls `album_free` on it.
+            unsafe { album_free(pixels.as_ptr()) };
+        }
+    }
+}
+
+// SAFETY: a decoded image is sent from the worker that decoded it to the UI
+// thread that draws it, which is the entire reason this type exists. The
+// pointer is owned exclusively -- the decoder returned it and kept nothing --
+// so moving the buffer moves the only way to reach it, and `malloc`'s
+// counterpart is callable from whichever thread ends up holding it.
+unsafe impl Send for PixelBuffer {}
 
 /// Decodes `path` to a thumbnail whose longest edge is at most `target_width`.
 ///
@@ -177,14 +237,17 @@ fn collect(status: i32, pixels: *mut u8, width: i32, height: i32) -> Option<Pixe
     }
 
     let length = (width as usize) * (height as usize) * 4;
-    // Copied out of the C allocation rather than adopted: the buffer came from
-    // malloc and has to go back to free, and a Vec that borrowed it would try
-    // to hand it to Rust's allocator instead.
-    let copied = unsafe { std::slice::from_raw_parts(pixels, length) }.to_vec();
-    unsafe { album_free(pixels) };
+    // Adopted rather than copied out. A `Vec` cannot hold this -- the buffer
+    // came from malloc and has to go back to free, and a Vec would hand it to
+    // Rust's allocator instead -- so `PixelBuffer::Native` is the `Vec` that
+    // frees it the right way. See the type for what the copy used to cost.
+    let pixels = match std::ptr::NonNull::new(pixels) {
+        Some(pixels) => pixels,
+        None => return None,
+    };
 
     Some(Pixels {
-        pixels: copied,
+        pixels: PixelBuffer::Native { pixels, length },
         width,
         height,
     })
@@ -302,7 +365,7 @@ mod portable {
         Some(Pixels {
             width: rgba.width() as i32,
             height: rgba.height() as i32,
-            pixels: rgba.into_raw(),
+            pixels: super::PixelBuffer::Owned(rgba.into_raw()),
         })
     }
 
