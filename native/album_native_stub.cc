@@ -40,11 +40,27 @@ int32_t album_decode_thumbnail(const uint16_t* path,
   return NoDecoder(out_pixels, out_w, out_h);
 }
 
-int32_t album_decode_full(const uint16_t* path,
-                          int32_t max_edge,
-                          uint8_t** out_pixels,
-                          int32_t* out_w,
-                          int32_t* out_h) {
+int32_t album_decode_region(const uint16_t* path,
+                            int32_t crop_x,
+                            int32_t crop_y,
+                            int32_t crop_w,
+                            int32_t crop_h,
+                            int32_t max_edge,
+                            uint8_t** out_pixels,
+                            int32_t* out_w,
+                            int32_t* out_h,
+                            int32_t* out_frame_w,
+                            int32_t* out_frame_h,
+                            int32_t* out_orientation) {
+  if (out_frame_w) {
+    *out_frame_w = 0;
+  }
+  if (out_frame_h) {
+    *out_frame_h = 0;
+  }
+  if (out_orientation) {
+    *out_orientation = 1;
+  }
   return NoDecoder(out_pixels, out_w, out_h);
 }
 

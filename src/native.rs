@@ -24,13 +24,20 @@ unsafe extern "C" {
     ) -> i32;
 
     /// The same, for the viewer: the frame itself rather than the container's
-    /// embedded thumbnail.
-    fn album_decode_full(
+    /// embedded thumbnail, and either all of it or one rectangle of it.
+    fn album_decode_region(
         path: *const u16,
+        crop_x: i32,
+        crop_y: i32,
+        crop_w: i32,
+        crop_h: i32,
         max_edge: i32,
         out_pixels: *mut *mut u8,
         out_w: *mut i32,
         out_h: *mut i32,
+        out_frame_w: *mut i32,
+        out_frame_h: *mut i32,
+        out_orientation: *mut i32,
     ) -> i32;
 
     /// Releases a buffer either decoder produced.
@@ -59,14 +66,27 @@ mod stubs {
         unsafe { no_decoder(out_pixels, out_w, out_h) }
     }
 
-    pub unsafe fn album_decode_full(
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn album_decode_region(
         _path: *const u16,
+        _crop_x: i32,
+        _crop_y: i32,
+        _crop_w: i32,
+        _crop_h: i32,
         _max_edge: i32,
         out_pixels: *mut *mut u8,
         out_w: *mut i32,
         out_h: *mut i32,
+        out_frame_w: *mut i32,
+        out_frame_h: *mut i32,
+        out_orientation: *mut i32,
     ) -> i32 {
-        unsafe { no_decoder(out_pixels, out_w, out_h) }
+        unsafe {
+            *out_frame_w = 0;
+            *out_frame_h = 0;
+            *out_orientation = 1;
+            no_decoder(out_pixels, out_w, out_h)
+        }
     }
 
     unsafe fn no_decoder(out_pixels: *mut *mut u8, out_w: *mut i32, out_h: *mut i32) -> i32 {
@@ -86,7 +106,96 @@ mod stubs {
 }
 
 #[cfg(test)]
-use stubs::{album_decode_full, album_decode_thumbnail, album_free, album_pick_folder};
+use stubs::{album_decode_region, album_decode_thumbnail, album_free, album_pick_folder};
+
+/// A rectangle of a frame's own pixels, the way the decoder addresses them.
+///
+/// "The frame's own pixels" is the file's coordinate system, before its EXIF
+/// orientation is applied -- which for a photograph taken with the phone
+/// turned sideways is not the one the reader sees. Everything above this
+/// module works in the upright photograph, so the two are told apart here and
+/// nowhere else: [`Region::from_upright`] is the only crossing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Region {
+    /// The frame rectangle that shows as the given rectangle of the *upright*
+    /// photograph.
+    ///
+    /// `frame` is the frame's own size and `orientation` its EXIF tag, both as
+    /// the decoder reported them. The eight cases are the eight orientations,
+    /// and each is the inverse of the transform WIC applies on the way out:
+    /// for a photograph turned a quarter clockwise to be seen upright
+    /// (orientation 6), the top-left of what the reader sees is the
+    /// bottom-left of what is in the file, and a rectangle's width in the one
+    /// is its height in the other.
+    ///
+    /// Clamped to the frame, because the caller works this out from a window
+    /// and a zoom and the arithmetic lands a pixel outside more often than it
+    /// does not.
+    pub fn from_upright(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        frame: (i32, i32),
+        orientation: u16,
+    ) -> Region {
+        let (fw, fh) = frame;
+        // Named for what they are on the way back: the far edges of the
+        // rectangle in upright coordinates, which is what a mirrored or
+        // rotated axis is measured from.
+        let (right, bottom) = (x + width, y + height);
+        let (rx, ry, rw, rh) = match orientation {
+            2 => (fw - right, y, width, height),
+            3 => (fw - right, fh - bottom, width, height),
+            4 => (x, fh - bottom, width, height),
+            5 => (y, x, height, width),
+            6 => (y, fh - right, height, width),
+            7 => (fw - bottom, fh - right, height, width),
+            8 => (fw - bottom, x, height, width),
+            _ => (x, y, width, height),
+        };
+        let left = rx.clamp(0, fw.max(0));
+        let top = ry.clamp(0, fh.max(0));
+        Region {
+            x: left,
+            y: top,
+            width: (rx + rw).clamp(0, fw.max(0)) - left,
+            height: (ry + rh).clamp(0, fh.max(0)) - top,
+        }
+    }
+}
+
+/// The photograph's size as the reader sees it: the frame's own size, with the
+/// axes swapped for the four orientations that turn it a quarter of the way
+/// round.
+pub fn upright_size(frame: (i32, i32), orientation: u16) -> (i32, i32) {
+    match orientation {
+        5..=8 => (frame.1, frame.0),
+        _ => frame,
+    }
+}
+
+/// A decode, and what the file said about the frame it was taken from.
+///
+/// The frame's size and orientation come back with every decode because a
+/// caller holding one rectangle of a photograph cannot work out either from
+/// the pixels it was given, and needs both to ask for the next rectangle.
+pub struct Decode {
+    pub pixels: Pixels,
+    /// The frame's own size, before orientation. Pass it back through
+    /// [`Region::from_upright`]; for the photograph as the reader sees it, ask
+    /// [`upright_size`].
+    pub frame: (i32, i32),
+    /// The EXIF orientation tag, 1 to 8.
+    pub orientation: u16,
+}
 
 /// A decoded image: tightly packed premultiplied RGBA, ready to hand to
 /// `Image::from_pixels` without touching a byte of it.
@@ -197,31 +306,66 @@ pub fn decode_thumbnail(path: &std::path::Path, target_width: i32) -> Option<Pix
 /// embedded-thumbnail fast path, scaled down only if it is larger than
 /// `max_edge`.
 ///
+/// `region` is a rectangle of the frame's own pixels -- see [`Region`] -- or
+/// `None` for the whole photograph. The rectangle is clipped before anything
+/// is scaled, so what a zoomed-in reader costs is a window's worth of pixels
+/// rather than a file's worth: see `album_decode_region` in
+/// `native/album_native_win.cc`.
+///
 /// Blocking, and far more so than [`decode_thumbnail`] -- a modern phone
 /// photograph is tens of megapixels. It runs on a thread of its own; see
 /// `viewer::Viewer::open`.
 #[cfg(not(windows))]
-pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
-    portable::decode(path, max_edge)
+pub fn decode_region(
+    path: &std::path::Path,
+    region: Option<Region>,
+    max_edge: i32,
+) -> Option<Decode> {
+    portable::decode_region(path, region, max_edge)
 }
 
 #[cfg(windows)]
-pub fn decode_full(path: &std::path::Path, max_edge: i32) -> Option<Pixels> {
+pub fn decode_region(
+    path: &std::path::Path,
+    region: Option<Region>,
+    max_edge: i32,
+) -> Option<Decode> {
     let wide = to_utf16(path);
     let mut pixels: *mut u8 = std::ptr::null_mut();
     let mut width: i32 = 0;
     let mut height: i32 = 0;
+    let mut frame_width: i32 = 0;
+    let mut frame_height: i32 = 0;
+    let mut orientation: i32 = 1;
+    let crop = region.unwrap_or(Region {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    });
 
     let status = unsafe {
-        album_decode_full(
+        album_decode_region(
             wide.as_ptr(),
+            crop.x,
+            crop.y,
+            crop.width,
+            crop.height,
             max_edge,
             &mut pixels,
             &mut width,
             &mut height,
+            &mut frame_width,
+            &mut frame_height,
+            &mut orientation,
         )
     };
-    collect(status, pixels, width, height)
+    let pixels = collect(status, pixels, width, height)?;
+    Some(Decode {
+        pixels,
+        frame: (frame_width, frame_height),
+        orientation: orientation.clamp(1, 8) as u16,
+    })
 }
 
 /// Takes ownership of what a decoder produced, or frees it and reports nothing.
@@ -335,6 +479,13 @@ mod portable {
             .ok()?;
         let decoded = reader.decode().ok()?;
 
+        scale_and_premultiply(decoded, max_edge)
+    }
+
+    /// The half of a portable decode that is the same whether or not a
+    /// rectangle was asked for: down to `max_edge`, then into the one layout
+    /// the engine takes.
+    fn scale_and_premultiply(decoded: image::DynamicImage, max_edge: i32) -> Option<Pixels> {
         let (width, height) = (decoded.width(), decoded.height());
         if width == 0 || height == 0 {
             return None;
@@ -371,6 +522,46 @@ mod portable {
             width: rgba.width() as i32,
             height: rgba.height() as i32,
             pixels: super::PixelBuffer::Owned(rgba.into_raw()),
+        })
+    }
+
+    /// [`super::decode_region`] without a system codec.
+    ///
+    /// The crop happens after the decode rather than inside it, because
+    /// `image` decodes whole files and there is nothing here to ask for a
+    /// band. So this saves the texture but not the decode -- the same trade
+    /// the rest of this module makes.
+    ///
+    /// The orientation is reported as 1 and the frame as what came out.
+    /// `image` applies no EXIF transform, so what it produced *is* upright as
+    /// far as anything above can tell, and a `Region` computed against that is
+    /// the identity case.
+    pub fn decode_region(
+        path: &Path,
+        region: Option<super::Region>,
+        max_edge: i32,
+    ) -> Option<super::Decode> {
+        let reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        let decoded = reader.decode().ok()?;
+        let frame = (decoded.width() as i32, decoded.height() as i32);
+
+        let cropped = match region {
+            Some(region) if region.width > 0 && region.height > 0 => decoded.crop_imm(
+                region.x.max(0) as u32,
+                region.y.max(0) as u32,
+                region.width as u32,
+                region.height as u32,
+            ),
+            _ => decoded,
+        };
+
+        Some(super::Decode {
+            pixels: scale_and_premultiply(cropped, max_edge)?,
+            frame,
+            orientation: 1,
         })
     }
 
@@ -430,5 +621,114 @@ mod portable {
                 .map(|mut entries| entries.next().is_some())
                 .unwrap_or(false)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The photograph a phone takes with its long edge upright: 4000x3000 in
+    /// the file, 3000x4000 on the screen.
+    const FRAME: (i32, i32) = (4000, 3000);
+
+    #[test]
+    fn a_photograph_the_camera_turned_is_shown_the_other_way_round() {
+        assert_eq!(upright_size(FRAME, 1), (4000, 3000));
+        assert_eq!(
+            upright_size(FRAME, 3),
+            (4000, 3000),
+            "half a turn is not a turn"
+        );
+        assert_eq!(upright_size(FRAME, 6), (3000, 4000));
+        assert_eq!(upright_size(FRAME, 8), (3000, 4000));
+    }
+
+    #[test]
+    fn the_whole_upright_photograph_is_the_whole_frame() {
+        // Whatever the orientation, asking for all of what the reader sees has
+        // to be asking for all of what is in the file. It is the case that
+        // says the axes were swapped in the right direction.
+        for orientation in 1..=8 {
+            let (uw, uh) = upright_size(FRAME, orientation);
+            assert_eq!(
+                Region::from_upright(0, 0, uw, uh, FRAME, orientation),
+                Region {
+                    x: 0,
+                    y: 0,
+                    width: FRAME.0,
+                    height: FRAME.1
+                },
+                "orientation {orientation}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corner_of_what_is_seen_is_the_corner_of_the_file_that_became_it() {
+        // Orientation 6 is the file turned a quarter clockwise to be shown
+        // upright, so the top-left of the photograph is the bottom-left of the
+        // file -- and a rectangle 100 wide and 200 tall on screen is 200 wide
+        // and 100 tall in the file.
+        assert_eq!(
+            Region::from_upright(0, 0, 100, 200, FRAME, 6),
+            Region {
+                x: 0,
+                y: 2900,
+                width: 200,
+                height: 100
+            }
+        );
+
+        // Orientation 8 turns it the other way, so the same corner comes from
+        // the top-right of the file.
+        assert_eq!(
+            Region::from_upright(0, 0, 100, 200, FRAME, 8),
+            Region {
+                x: 3800,
+                y: 0,
+                width: 200,
+                height: 100
+            }
+        );
+
+        // And the mirrored ones move along one axis and leave the other.
+        assert_eq!(
+            Region::from_upright(0, 0, 100, 200, FRAME, 2),
+            Region {
+                x: 3900,
+                y: 0,
+                width: 100,
+                height: 200
+            }
+        );
+    }
+
+    #[test]
+    fn a_rectangle_reaching_past_the_frame_is_cut_to_it() {
+        // The caller works these out from a window and a zoom, and a rectangle
+        // a pixel outside an 8000-pixel frame is what WIC answers E_INVALIDARG
+        // to -- which on screen is a photograph that goes black.
+        let region = Region::from_upright(-50, -50, 200, 200, FRAME, 1);
+        assert_eq!(
+            region,
+            Region {
+                x: 0,
+                y: 0,
+                width: 150,
+                height: 150
+            }
+        );
+
+        let region = Region::from_upright(3900, 2900, 400, 400, FRAME, 1);
+        assert_eq!(
+            region,
+            Region {
+                x: 3900,
+                y: 2900,
+                width: 100,
+                height: 100
+            }
+        );
     }
 }

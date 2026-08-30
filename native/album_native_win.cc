@@ -120,20 +120,43 @@ class ScopedCom {
   bool owned_ = false;
 };
 
-// Decodes `path` into a premultiplied-RGBA buffer whose longest
-// pre-orientation edge is at most `max_edge`.
+// Decodes `path`, or a rectangle of it, into a premultiplied-RGBA buffer whose
+// longest edge is at most `max_edge`.
 //
 // `allow_embedded` chooses between the two things this file is asked for. A
 // grid thumbnail takes the container's embedded copy when there is one, which
 // is what makes a folder of phone photographs scroll at all. The full-image
 // viewer must not: the embedded copy is a couple of hundred pixels across, so
 // taking it would show a blurred square where the photograph should be.
+//
+// `crop` is a rectangle of the frame's *own* pixels, before its EXIF
+// orientation is applied -- the coordinates WIC addresses the file in. It is
+// null for the whole frame, which is every thumbnail and the viewer's first
+// decode. Working out which rectangle of the file corresponds to the part of
+// the upright photograph the reader is looking at is the caller's; see
+// `Region::from_upright` in `src/native.rs`, which is where that arithmetic
+// lives and where it is tested.
+//
+// The clip goes *before* the scaler, and that is the whole point of it. A
+// reader zoomed into a 48-megapixel photograph is looking at a window's worth
+// of it at close to one pixel for one: scaling first would mean decoding all
+// 48 megapixels and throwing nine tenths away, which is the memory this exists
+// not to spend. Clipped first, the decoder is asked for the bands the
+// rectangle covers and the buffer that comes out is the size of the window.
+//
+// `out_frame_w`, `out_frame_h` and `out_orientation` report the frame itself
+// -- what is in the file, whatever was asked for here -- so that a caller
+// holding one crop still knows how big the photograph is and which way up.
 int32_t DecodeImage(const uint16_t* path,
                     int32_t max_edge,
                     bool allow_embedded,
+                    const WICRect* crop,
                     uint8_t** out_pixels,
                     int32_t* out_w,
-                    int32_t* out_h) {
+                    int32_t* out_h,
+                    int32_t* out_frame_w,
+                    int32_t* out_frame_h,
+                    int32_t* out_orientation) {
   if (!path || !out_pixels || !out_w || !out_h) {
     return E_POINTER;
   }
@@ -141,6 +164,15 @@ int32_t DecodeImage(const uint16_t* path,
   *out_pixels = nullptr;
   *out_w = 0;
   *out_h = 0;
+  if (out_frame_w) {
+    *out_frame_w = 0;
+  }
+  if (out_frame_h) {
+    *out_frame_h = 0;
+  }
+  if (out_orientation) {
+    *out_orientation = 1;
+  }
 
   ScopedCom com(COINIT_MULTITHREADED);
 
@@ -148,6 +180,7 @@ int32_t DecodeImage(const uint16_t* path,
   IWICBitmapDecoder* decoder = nullptr;
   IWICBitmapFrameDecode* frame = nullptr;
   IWICBitmapSource* source = nullptr;  // embedded thumbnail, or the full frame
+  IWICBitmapClipper* clipper = nullptr;
   IWICBitmapScaler* scaler = nullptr;
   IWICBitmap* upright_from = nullptr;  // see the rotator below
   IWICBitmapFlipRotator* rotator = nullptr;
@@ -169,6 +202,22 @@ int32_t DecodeImage(const uint16_t* path,
   unsigned short orientation = 1;
   if (SUCCEEDED(hr)) {
     orientation = ReadOrientation(frame);
+
+    // The frame's own size and which way up it is, reported whatever is asked
+    // for below. A caller holding a crop cannot work either out from the
+    // pixels it was given, and needs both to ask for the next one.
+    UINT frame_w = 0, frame_h = 0;
+    if (SUCCEEDED(frame->GetSize(&frame_w, &frame_h))) {
+      if (out_frame_w) {
+        *out_frame_w = static_cast<int32_t>(frame_w);
+      }
+      if (out_frame_h) {
+        *out_frame_h = static_cast<int32_t>(frame_h);
+      }
+    }
+    if (out_orientation) {
+      *out_orientation = static_cast<int32_t>(orientation);
+    }
 
     // Fast path: the container's own embedded thumbnail (the HEIC thumbnail
     // item, the JPEG EXIF thumb). This is the whole reason a folder of phone
@@ -193,6 +242,52 @@ int32_t DecodeImage(const uint16_t* path,
   }
 
   IWICBitmapSource* pipeline = source;
+
+  // Clipped first, so that everything below it -- the scaler's target size,
+  // the rotator's cache, the buffer -- is the size of the rectangle rather
+  // than the size of the photograph.
+  if (SUCCEEDED(hr) && crop != nullptr) {
+    WICRect wanted = *crop;
+    // Clamped rather than trusted. The caller computes this rectangle from a
+    // window and a zoom, and the arithmetic that lands it one pixel outside an
+    // 8000-pixel frame is the arithmetic nobody notices until WIC answers
+    // E_INVALIDARG and the photograph goes black.
+    if (wanted.X < 0) {
+      wanted.Width += wanted.X;
+      wanted.X = 0;
+    }
+    if (wanted.Y < 0) {
+      wanted.Height += wanted.Y;
+      wanted.Y = 0;
+    }
+    if (wanted.X < static_cast<INT>(sw) && wanted.Y < static_cast<INT>(sh)) {
+      if (wanted.X + wanted.Width > static_cast<INT>(sw)) {
+        wanted.Width = static_cast<INT>(sw) - wanted.X;
+      }
+      if (wanted.Y + wanted.Height > static_cast<INT>(sh)) {
+        wanted.Height = static_cast<INT>(sh) - wanted.Y;
+      }
+      // A rectangle that is the whole frame is not worth a clipper, and an
+      // empty one is not a rectangle. Either way the pipeline is left alone
+      // and the whole frame is decoded, which is a picture rather than a
+      // failure.
+      const bool whole = wanted.X == 0 && wanted.Y == 0 &&
+                         wanted.Width == static_cast<INT>(sw) &&
+                         wanted.Height == static_cast<INT>(sh);
+      if (wanted.Width > 0 && wanted.Height > 0 && !whole) {
+        hr = factory->CreateBitmapClipper(&clipper);
+        if (SUCCEEDED(hr)) {
+          hr = clipper->Initialize(pipeline, &wanted);
+        }
+        if (SUCCEEDED(hr)) {
+          pipeline = clipper;
+          sw = static_cast<UINT>(wanted.Width);
+          sh = static_cast<UINT>(wanted.Height);
+        }
+      }
+    }
+  }
+
   if (SUCCEEDED(hr)) {
     UINT tw = sw, th = sh;
     const UINT longest = sw > sh ? sw : sh;
@@ -321,6 +416,9 @@ int32_t DecodeImage(const uint16_t* path,
   if (scaler) {
     scaler->Release();
   }
+  if (clipper) {
+    clipper->Release();
+  }
   if (source) {
     source->Release();
   }
@@ -357,24 +455,49 @@ int32_t album_decode_thumbnail(const uint16_t* path,
                                uint8_t** out_pixels,
                                int32_t* out_w,
                                int32_t* out_h) {
-  return DecodeImage(path, target_width, /*allow_embedded=*/true, out_pixels,
-                     out_w, out_h);
+  return DecodeImage(path, target_width, /*allow_embedded=*/true,
+                     /*crop=*/nullptr, out_pixels, out_w, out_h,
+                     /*out_frame_w=*/nullptr, /*out_frame_h=*/nullptr,
+                     /*out_orientation=*/nullptr);
 }
 
-// The same, for the full-image viewer: the frame itself, never the embedded
-// thumbnail, scaled down only if it is larger than `max_edge`.
+// The full-image viewer's decode: the frame itself, never the embedded
+// thumbnail, and either all of it or one rectangle of it.
 //
-// Slow -- a phone photograph is tens of megapixels and this decodes all of it
-// -- which is why it runs on a thread of its own rather than in the thumbnail
-// pool, where it would hold a worker for a second while a screenful of cells
-// waited behind it.
-int32_t album_decode_full(const uint16_t* path,
-                          int32_t max_edge,
-                          uint8_t** out_pixels,
-                          int32_t* out_w,
-                          int32_t* out_h) {
-  return DecodeImage(path, max_edge, /*allow_embedded=*/false, out_pixels,
-                     out_w, out_h);
+// `crop_w` or `crop_h` at or below zero asks for the whole frame, which is
+// what the viewer wants when it opens a photograph -- the whole picture,
+// scaled to the window. Past that the reader zooms, and what they can see is a
+// window's worth of a photograph that may be six times the window across. Then
+// the rectangle is what is asked for, at close to one pixel for one, and the
+// buffer that comes back is the size of the window rather than the size of the
+// file. That is the difference between 192 MB and 24 MB for a 48-megapixel
+// photograph, and it is the same difference between showing its detail and
+// showing a 4096-pixel copy of it stretched.
+//
+// `crop_x` and `crop_y` are in the frame's own pixels, before orientation.
+// See `DecodeImage` above, and `Region::from_upright` in `src/native.rs` for
+// where they come from.
+//
+// Slow -- tens of megapixels for a whole frame -- which is why it runs on a
+// thread of its own rather than in the thumbnail pool, where it would hold a
+// worker for a second while a screenful of cells waited behind it.
+int32_t album_decode_region(const uint16_t* path,
+                            int32_t crop_x,
+                            int32_t crop_y,
+                            int32_t crop_w,
+                            int32_t crop_h,
+                            int32_t max_edge,
+                            uint8_t** out_pixels,
+                            int32_t* out_w,
+                            int32_t* out_h,
+                            int32_t* out_frame_w,
+                            int32_t* out_frame_h,
+                            int32_t* out_orientation) {
+  WICRect crop = {crop_x, crop_y, crop_w, crop_h};
+  const bool whole = crop_w <= 0 || crop_h <= 0;
+  return DecodeImage(path, max_edge, /*allow_embedded=*/false,
+                     whole ? nullptr : &crop, out_pixels, out_w, out_h,
+                     out_frame_w, out_frame_h, out_orientation);
 }
 
 void album_free(uint8_t* pixels) {
