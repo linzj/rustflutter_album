@@ -19,19 +19,39 @@
 //! the geometry and the interaction; the colour pipeline is a rendering
 //! capability the engine would have to grow first.
 //!
-//! # One decode at a time, cancelled by dropping the answer
+//! # One decode at a time, and only the one still wanted
 //!
-//! Opening a photograph spawns a thread and keeps the receiving end of a
-//! channel. Opening the next one replaces that receiver, which drops it, which
-//! makes the old thread's `send` fail -- so a superseded decode delivers
-//! nothing and exits. That is the whole of the cancellation the C# version
-//! spends a `CancellationTokenSource` on, and it lands in the same place the
-//! thumbnail pool did: a decode already running finishes, because it has been
-//! paid for, and only its result is thrown away.
+//! The reader walks the folder with the arrow keys, and a held key repeats
+//! some thirty times a second while a full decode of a 48-megapixel photograph
+//! takes the better part of one. Requests therefore arrive far faster than
+//! they can be answered, and every one but the last is an answer nobody will
+//! look at.
+//!
+//! So what the viewer keeps is a *slot* rather than a queue: one long-lived
+//! worker, and one place to put what is wanted now. Opening a photograph
+//! overwrites that slot. A photograph the reader has already stepped past is
+//! not decoded slowly and then discarded -- it is not decoded at all, because
+//! by the time the worker looked, the slot held a different name.
+//!
+//! This is the shape `thumbnails.rs` arrived at for the same reason ("a
+//! request that stops being wanted stops being in the queue, which is the same
+//! thing and is free"), and the shape upstream arrived at too: Flutter's
+//! decodes go to a pool sized once at startup -- `fml::ConcurrentMessageLoop`
+//! -- and `ScrollAwareImageProvider` asks whether an image is *still* wanted
+//! at the moment work could begin rather than at the moment it was asked for.
+//! Neither ever spawns a thread per request, and the reason is this file: one
+//! full-size decode costs tens of megabytes, so a bound on how many run at
+//! once is the only bound there is on what the viewer can take.
+//!
+//! A decode already handed to the worker is allowed to finish, as it is in the
+//! thumbnail pool: it has been paid for, and its result is either the one that
+//! is wanted or a cheap thing to throw away. What cannot happen is a second
+//! one starting beside it.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use rustflutter::engine::Color;
 use rustflutter::painting::Image;
@@ -72,6 +92,70 @@ const FIT_EPSILON: f32 = 0.0001;
 /// photograph is being judged against it.
 pub const BACKDROP: Color = Color::rgb(0x00, 0x00, 0x00);
 
+/// What the worker should decode next, if anything.
+struct Request {
+    index: usize,
+    path: PathBuf,
+}
+
+/// The worker's inbox: one request, replaced rather than queued, and the flag
+/// that lets a parked worker be told to stop.
+///
+/// A `Mutex` around both together rather than beside each other, because the
+/// worker has to read them in the same breath: a flag set while it is deciding
+/// to park is a flag it would not see until something else woke it.
+struct Slot {
+    wanted: Mutex<(Option<Request>, bool)>,
+    ready: Condvar,
+}
+
+/// One decode, on its way back. Carries what it was for, because by the time
+/// it lands the reader may be looking at something else -- see [`Viewer::pump`].
+struct Decoded {
+    index: usize,
+    path: PathBuf,
+    pixels: Option<Pixels>,
+}
+
+/// The worker: take whatever the slot holds, decode it, hand it back, repeat.
+///
+/// Parks when the slot is empty, which is what makes a viewer that is merely
+/// open cost nothing.
+fn run_worker(slot: &Slot, answers: &mpsc::Sender<Decoded>) {
+    loop {
+        let request = {
+            let Ok(mut guard) = slot.wanted.lock() else {
+                return;
+            };
+            loop {
+                if guard.1 {
+                    return;
+                }
+                if let Some(request) = guard.0.take() {
+                    break request;
+                }
+                let Ok(next) = slot.ready.wait(guard) else {
+                    return;
+                };
+                guard = next;
+            }
+        };
+
+        // Read outside the lock, and that is the point: while this runs, the
+        // reader can step ten photographs further on and the only cost is the
+        // slot being overwritten ten times.
+        let pixels = native::decode_full(&request.path, MAX_EDGE);
+        let sent = answers.send(Decoded {
+            index: request.index,
+            path: request.path,
+            pixels,
+        });
+        if sent.is_err() {
+            return; // the viewer went away
+        }
+    }
+}
+
 /// The full-image viewer's state. Lives in the model beside the thumbnail
 /// pipeline, for the same reason: an `Image` is an engine handle that only the
 /// UI thread may hold, and what crosses from the decode thread is bytes.
@@ -91,7 +175,21 @@ pub struct Viewer {
     /// Set when a decode came back with nothing. Distinct from "still loading":
     /// one says wait, the other says do not.
     failed: bool,
-    loading: Option<mpsc::Receiver<Option<Pixels>>>,
+
+    /// What the worker should decode next. Shared with it, and the only thing
+    /// that is.
+    slot: Arc<Slot>,
+    /// Finished decodes, wanted or not.
+    results: mpsc::Receiver<Decoded>,
+    /// The sending half, kept here so the channel cannot disconnect and so a
+    /// worker started later has one to be given.
+    answers: mpsc::Sender<Decoded>,
+    /// The decode thread, started by the first [`open`] and living until the
+    /// viewer does. `None` before then: a viewer nobody has opened should not
+    /// cost a thread, which is the same reason the rest of these are `None`.
+    ///
+    /// [`open`]: Viewer::open
+    worker: Option<std::thread::JoinHandle<()>>,
 
     /// A scale on the image's own pixels: 1.0 draws it one texel per logical
     /// pixel. Meaningless until [`fit`] has seen the view.
@@ -120,13 +218,20 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new() -> Viewer {
+        let (answers, results) = mpsc::channel();
         Viewer {
             index: None,
             path: None,
             image: None,
             natural: None,
             failed: false,
-            loading: None,
+            slot: Arc::new(Slot {
+                wanted: Mutex::new((None, false)),
+                ready: Condvar::new(),
+            }),
+            results,
+            answers,
+            worker: None,
             zoom: 1.0,
             offset: Offset::ZERO,
             needs_fit: false,
@@ -139,11 +244,16 @@ impl Viewer {
         self.index.is_some()
     }
 
-    /// Whether a decode is in flight. While this is true the album asks for
-    /// another frame, because the frame the picture lands in is the frame that
-    /// can show it.
+    /// Whether the open photograph is still on its way. While this is true the
+    /// album asks for another frame, because the frame the picture lands in is
+    /// the frame that can show it.
+    ///
+    /// Read off the model rather than tracked: a photograph is open, it has no
+    /// picture, and nothing said it could not have one -- which is the same
+    /// three facts the viewer draws its "loading" state from, so a fourth
+    /// field claiming the same thing could only ever disagree with them.
     pub fn is_busy(&self) -> bool {
-        self.loading.is_some()
+        self.index.is_some() && self.image.is_none() && !self.failed
     }
 
     pub fn index(&self) -> Option<usize> {
@@ -168,10 +278,11 @@ impl Viewer {
 
     /// Opens `path`, replacing whatever was open.
     ///
-    /// The previous decode's receiver goes first, on purpose: dropping it is
-    /// what tells the thread behind it that nobody is listening.
+    /// Cheap however fast it is called: the request overwrites the worker's
+    /// slot, so a held arrow key costs one slot write per repeat and not one
+    /// thread, one file handle and one full-size decode per repeat. That
+    /// distinction is the whole of the module doc above.
     pub fn open(&mut self, index: usize, path: PathBuf) {
-        self.loading = None;
         self.index = Some(index);
         self.path = Some(path.clone());
         self.image = None;
@@ -182,18 +293,49 @@ impl Viewer {
         self.offset = Offset::ZERO;
         self.pinch_from = None;
 
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("album.viewer"))
-            .spawn(move || {
-                let _ = sender.send(native::decode_full(&path, MAX_EDGE));
-            });
-        match spawned {
-            Ok(_) => self.loading = Some(receiver),
+        if !self.start_worker() {
             // Out of threads. Decoding on the UI thread instead would freeze
             // the window for a second, which is the one thing this application
             // is written to avoid.
-            Err(_) => self.failed = true,
+            self.failed = true;
+            return;
+        }
+        if let Ok(mut guard) = self.slot.wanted.lock() {
+            // Replaced, never appended. What was in here is a photograph the
+            // reader has already left.
+            guard.0 = Some(Request { index, path });
+        }
+        self.slot.ready.notify_one();
+    }
+
+    /// Starts the decode thread if it is not running. Whether there is one.
+    fn start_worker(&mut self) -> bool {
+        if self.worker.is_some() {
+            return true;
+        }
+        let slot = Arc::clone(&self.slot);
+        let answers = self.answers.clone();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("album.viewer"))
+            .spawn(move || run_worker(&slot, &answers));
+        match spawned {
+            Ok(handle) => {
+                self.worker = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Forgets a request the worker has not taken yet.
+    ///
+    /// Only ever a request: one it has taken is being decoded, and stopping
+    /// that would mean interrupting a single blocking call inside the system
+    /// codec, which there is no way to ask for and no need to -- it is one
+    /// decode, and it ends.
+    fn forget_request(&mut self) {
+        if let Ok(mut guard) = self.slot.wanted.lock() {
+            guard.0 = None;
         }
     }
 
@@ -210,7 +352,6 @@ impl Viewer {
             Image::from_pixels(&[0u8; 4], 1, 1).expect("the stub allocates"),
         ));
         self.natural = Some(natural);
-        self.loading = None;
         self.failed = false;
         self.needs_fit = true;
         self.zoom = 1.0;
@@ -219,7 +360,7 @@ impl Viewer {
     }
 
     pub fn close(&mut self) {
-        self.loading = None;
+        self.forget_request();
         self.index = None;
         self.path = None;
         self.image = None;
@@ -249,35 +390,45 @@ impl Viewer {
         true
     }
 
-    /// Collects a finished decode. Returns whether anything changed.
+    /// Collects finished decodes. Returns whether anything changed.
     pub fn pump(&mut self) -> bool {
-        let Some(receiver) = &self.loading else {
-            return false;
-        };
-        let decoded = match receiver.try_recv() {
-            Ok(decoded) => decoded,
-            Err(mpsc::TryRecvError::Empty) => return false,
-            // The thread went away without sending, which it only does if it
-            // panicked. Nothing is coming.
-            Err(mpsc::TryRecvError::Disconnected) => None,
-        };
-        self.loading = None;
-
-        // The one place a full-size `Image` is made, and it has to be this
-        // thread: an image is a raw engine handle. What crossed is bytes.
-        let image = decoded.and_then(|pixels| {
-            let size = Size::new(pixels.width as f32, pixels.height as f32);
-            Image::from_pixels(&pixels.pixels, pixels.width, pixels.height).map(|it| (it, size))
-        });
-        match image {
-            Some((image, size)) => {
-                self.image = Some(Rc::new(image));
-                self.natural = Some(size);
-                self.needs_fit = true;
+        let mut changed = false;
+        while let Ok(decoded) = self.results.try_recv() {
+            // A photograph the reader has already stepped past. It was taken
+            // from the slot before the next request landed there, so it was
+            // paid for; what it is not is the picture to draw, and a failure
+            // it reported is not this photograph's failure either.
+            if self.index != Some(decoded.index) || self.path.as_deref() != Some(&decoded.path) {
+                continue;
             }
-            None => self.failed = true,
+            changed = true;
+
+            // The one place a full-size `Image` is made, and it has to be this
+            // thread: an image is a raw engine handle. What crossed is bytes.
+            let image = decoded.pixels.and_then(|pixels| {
+                let size = Size::new(pixels.width as f32, pixels.height as f32);
+                Image::from_pixels(&pixels.pixels, pixels.width, pixels.height).map(|it| (it, size))
+            });
+            match image {
+                Some((image, size)) => {
+                    self.image = Some(Rc::new(image));
+                    self.natural = Some(size);
+                    self.needs_fit = true;
+                }
+                None => self.failed = true,
+            }
         }
-        true
+
+        // The worker only ends on its own if it panicked, and a photograph
+        // waiting on a worker that is never going to answer would keep
+        // `is_busy` true and the frame loop turning for as long as the viewer
+        // stayed open. Nothing is coming; say so.
+        if self.is_busy() && self.worker.as_ref().is_some_and(|it| it.is_finished()) {
+            self.worker = None;
+            self.failed = true;
+            changed = true;
+        }
+        changed
     }
 
     // -- the view transform ---------------------------------------------------
@@ -511,6 +662,25 @@ impl Viewer {
 impl Default for Viewer {
     fn default() -> Viewer {
         Viewer::new()
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        // Told to stop and then woken: a worker parked in `wait` will not
+        // notice a flag it is not awake to read. The same pair, and for the
+        // same reason, as `Thumbnails::drop`.
+        if let Ok(mut guard) = self.slot.wanted.lock() {
+            guard.0 = None;
+            guard.1 = true;
+        }
+        self.slot.ready.notify_all();
+        if let Some(worker) = self.worker.take() {
+            // A worker inside a decode finishes it first. That is bounded by
+            // one photograph, and it is why this joins rather than detaching:
+            // the decoder is writing into a buffer this process owns.
+            let _ = worker.join();
+        }
     }
 }
 
@@ -818,6 +988,56 @@ mod tests {
         assert!(!viewer.is_busy(), "the decode never came back");
         assert!(viewer.failed(), "the failure was not recorded");
         assert!(viewer.image().is_none());
+    }
+
+    /// The regression this file was rewritten for. A held arrow key steps once
+    /// per repeat, some thirty times a second, and each step used to spawn a
+    /// thread that decoded a full-size photograph whether or not anyone still
+    /// wanted it. Two seconds of it took the process to a thousand threads and
+    /// ten gigabytes.
+    #[test]
+    fn a_burst_of_opens_costs_one_worker_and_one_request() {
+        let mut viewer = Viewer::new();
+        for index in 0..200 {
+            viewer.open(index, PathBuf::from(format!("{index}.jpg")));
+        }
+
+        assert!(viewer.worker.is_some(), "no worker was started");
+        let guard = viewer.slot.wanted.lock().expect("the slot");
+        // Whatever is in the slot is the last photograph asked for; the 199
+        // before it are not queued behind it, and never were requests a thread
+        // was spawned for. Empty is equally correct -- it means the worker
+        // took the last one already.
+        assert!(
+            guard.0.as_ref().is_none_or(|request| request.index == 199),
+            "the slot held a photograph the reader had already stepped past"
+        );
+    }
+
+    /// A decode the worker had already started when the reader moved on. It
+    /// arrives addressed to a photograph that is no longer open, and the
+    /// viewer has to recognise that -- otherwise a failure belonging to one
+    /// photograph is reported against another.
+    #[test]
+    fn a_result_for_a_photograph_already_left_is_not_this_ones_answer() {
+        let mut viewer = Viewer::new();
+        viewer.index = Some(7);
+        viewer.path = Some(PathBuf::from("7.jpg"));
+
+        viewer
+            .answers
+            .send(Decoded {
+                index: 6,
+                path: PathBuf::from("6.jpg"),
+                pixels: None,
+            })
+            .expect("the viewer holds the receiver");
+        assert!(!viewer.pump(), "a stale decode counted as a change");
+        assert!(
+            !viewer.failed(),
+            "the previous photograph's failure was recorded against this one"
+        );
+        assert!(viewer.is_busy(), "the viewer stopped waiting for its own");
     }
 
     #[test]
