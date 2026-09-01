@@ -47,6 +47,20 @@ const THUMB: f32 = 74.0;
 const THUMB_PITCH: f32 = 80.0;
 const STRIP_INSET: f32 = 12.0;
 
+/// The slice of a stop's photographs the strip can show at a scroll offset,
+/// widened by one viewport on each side so a drag lands on pictures rather
+/// than placeholders. The painter draws the exact on-screen range; this is
+/// the decode window the build side hands the thumbnail pipeline. The two
+/// differ deliberately: the window has to stay bounded by the screen, because
+/// the pipeline never evicts anything inside its window (see
+/// `Thumbnails::evict`), so handing it a whole stop would pin every
+/// photograph of the stop in memory for as long as the stop is shown.
+pub fn strip_window(scroll: f32, width: f32, len: usize) -> std::ops::Range<usize> {
+    let first = (((scroll - STRIP_INSET - width).max(0.0) / THUMB_PITCH).floor() as usize).min(len);
+    let last = (((scroll + width * 2.0) / THUMB_PITCH).ceil() as usize).min(len);
+    first..last.max(first)
+}
+
 /// The playback controls: above the timeline (or the strip), inset from the
 /// corner.
 const CONTROL_HEIGHT: f32 = 40.0;

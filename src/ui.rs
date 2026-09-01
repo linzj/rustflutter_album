@@ -293,8 +293,17 @@ impl StatefulComponent for HomePage {
             // stop its strip is showing.
             if album.map_mode {
                 if let Some(stop) = album.map.display_stop() {
-                    let photos = album.map.stops[stop].photos.clone();
-                    album.thumbnails.set_window(photos);
+                    // The strip's visible slice, not the stop's whole list:
+                    // the pipeline never evicts what the window names, so the
+                    // window has to stay bounded by the screen the way the
+                    // grid's is.
+                    let photos = &album.map.stops[stop].photos;
+                    let window = map_view::strip_window(
+                        album.map.strip_scroll,
+                        self.size.width,
+                        photos.len(),
+                    );
+                    album.thumbnails.set_window(photos[window].to_vec());
                 }
             } else {
                 let wanted = metrics.indices(metrics.with_overscan(rows), count);
